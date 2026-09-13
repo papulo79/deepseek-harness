@@ -12,7 +12,6 @@ import { bridge, DEFAULT_MAX_REQUEST_BODY_BYTES } from './http-bridge.ts'
 import { assertTrustedAuthority, isTrustedApiRequest } from './api-request-trust.ts'
 import { BrowserAuth, type BrowserPairingPolicy } from './browser-auth.ts'
 import { HostConnectionService } from './rpc-host.ts'
-import type { HostConnectionHandle } from './rpc.ts'
 import { ConnectionRecoveryConfigSchema, resolveConnectionConfig, type ConnectionRecoveryConfig } from './recovery-config.ts'
 
 export type {
@@ -81,6 +80,9 @@ const PAIRING_PATH = '/pair'
 
 /** Maximum accepted pairing form body; the form carries one six-digit field. */
 const MAX_PAIRING_BODY_BYTES = 1024
+
+/** Media type the pairing form submits; any other type is refused before the body is read. */
+const PAIRING_MEDIA_TYPE = 'application/x-www-form-urlencoded'
 
 /** Failed PIN submissions from one peer address before that address is locked out. */
 const DEFAULT_MAX_PAIRING_ATTEMPTS = 5
@@ -193,11 +195,8 @@ export async function apply(ctx: Context, config?: ConnectionConfig): Promise<vo
     }
   }
   assertImageBodyCapacity(ctx, maxRequestBodyBytes)
-  const connection = new HostConnectionService(
-    ctx,
-    trustedHosts,
-    await BrowserAuth.create(ctx.root, ctx.credentials, cookieMaxAgeDays, pairing),
-  )
+  const browserAuth = await BrowserAuth.create(ctx.root, ctx.credentials, cookieMaxAgeDays, pairing)
+  const connection = new HostConnectionService(ctx, trustedHosts, browserAuth)
   ctx.inject(['webServer'], (webCtx) => {
     assertImageBodyCapacity(webCtx, maxRequestBodyBytes)
     webCtx.on('webserver/index-inject', (table) => {
@@ -227,7 +226,7 @@ export async function apply(ctx: Context, config?: ConnectionConfig): Promise<vo
         kind: 'exact',
         path: PAIRING_PATH,
         handler: (req, res) => handlePairingSubmission(
-          connection, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
+          browserAuth, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
         ),
       }
       webCtx.effect(
@@ -242,12 +241,20 @@ export async function apply(ctx: Context, config?: ConnectionConfig): Promise<vo
 }
 
 /**
- * Serve one `/pair` submission: trust fence, method and body-size limits, form
- * parse, then the PIN exchange. This route owns every response, so the
- * frontend-static fallback keeps serving only GET and HEAD.
+ * Serve one `/pair` submission: trust fence, method, media type and body-size
+ * limits, form parse, then the PIN exchange. This route is the exchange's only
+ * caller and owns every response, so the frontend-static fallback keeps serving
+ * only GET and HEAD.
+ * @param browserAuth - pairing owner; the fence below stops a cross-site page
+ * from spending a peer's attempt budget.
+ * @param trustedHosts - authorities the `/api` fence accepts.
+ * @param bindHost - listener bind IP literal accepted by the trust fence.
+ * @param protocol - listener protocol for authority normalization.
+ * @param req - pairing request.
+ * @param res - response this route owns for every outcome.
  */
 async function handlePairingSubmission(
-  connection: HostConnectionHandle,
+  browserAuth: BrowserAuth,
   trustedHosts: readonly string[],
   bindHost: string,
   protocol: 'http:' | 'https:',
@@ -265,9 +272,9 @@ async function handlePairingSubmission(
     return
   }
   const mediaType = req.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
-  if (mediaType !== 'application/x-www-form-urlencoded') {
+  if (mediaType !== PAIRING_MEDIA_TYPE) {
     res.writeHead(415, { 'cache-control': 'no-store' })
-    res.end('content type must be application/x-www-form-urlencoded')
+    res.end()
     return
   }
   const body = await readPairingBody(req)
@@ -284,12 +291,12 @@ async function handlePairingSubmission(
     res.end()
     return
   }
-  connection.authorizePairing({
+  browserAuth.authorizePairing({
     method: req.method,
     url: req.url,
     headers: req.headers,
     peerAddress: req.socket.remoteAddress ?? undefined,
-  }, pin, res)
+  }, pin, res, protocol === 'https:')
 }
 
 /** Buffer one pairing body up to the cap, or undefined when it exceeds it. */
