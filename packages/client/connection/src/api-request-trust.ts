@@ -13,13 +13,8 @@
  */
 
 import { isLoopbackHostname } from './loopback-hostname.ts'
+import { requestHeader } from './request-headers.ts'
 import type { ConnectionTrustRequest } from './rpc.ts'
-
-function header(headers: ConnectionTrustRequest['headers'], name: string): string | undefined {
-  if (headers instanceof Headers) return headers.get(name) ?? undefined
-  const value = headers[name]
-  return typeof value === 'string' ? value : undefined
-}
 
 /**
  * Normalized URL of a bare authority (hostname lowercased, default port
@@ -148,7 +143,7 @@ export function isTrustedApiRequest(
   // (images and navigations) arrives with neither Origin nor
   // Fetch-Metadata, indistinguishable from curl, and its response is readable
   // by the rebound page.
-  const host = header(request.headers, 'host')
+  const host = requestHeader(request.headers, 'host')
   if (host === undefined) return false
   const hostUrl = parseAuthority(host, protocol)
   if (hostUrl === undefined) return false
@@ -157,12 +152,12 @@ export function isTrustedApiRequest(
     && !isBindAddressAuthority(hostUrl, bindHost)) return false
   // Cross-site fence: modern browsers label the initiator relationship on
   // every fetch; an explicit cross-site marker is refused regardless of Origin.
-  if (header(request.headers, 'sec-fetch-site') === 'cross-site') return false
+  if (requestHeader(request.headers, 'sec-fetch-site') === 'cross-site') return false
   // Origin fence: when a browser attaches an Origin it must be exactly this
   // authority (compared through the same normalization as the Host). Absent
   // Origin is fine — the Host fence above already bound the request. The
   // literal "null" (sandboxed iframes, file: pages) is an opaque origin, refused.
-  const origin = header(request.headers, 'origin')
+  const origin = requestHeader(request.headers, 'origin')
   if (origin === undefined) return true
   return isSameAuthorityOrigin(origin, host)
 }

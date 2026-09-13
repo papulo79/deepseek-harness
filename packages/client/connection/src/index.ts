@@ -233,12 +233,21 @@ export async function apply(ctx: Context, config?: ConnectionConfig): Promise<vo
       handler: (req, res) => { connection.authorizeConnect(req, res) },
     }), 'client-connection: /connect route')
     if (pairing !== undefined) {
+      let exhaustedReported = false
       const pairingRoute: WebRoute = {
         kind: 'exact',
         path: PAIRING_PATH,
-        handler: (req, res) => handlePairingSubmission(
-          browserAuth, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
-        ),
+        handler: (req, res) => {
+          // The operator reads this console, not the phone that is being
+          // refused, so an exhausted budget is reported once here.
+          if (!exhaustedReported && browserAuth.pairingBudgetExhausted) {
+            exhaustedReported = true
+            webCtx.logger.warn('client-connection: LAN pairing stopped for this process; restart dsh web to mint a new PIN')
+          }
+          return handlePairingSubmission(
+            browserAuth, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
+          )
+        },
       }
       webCtx.effect(
         () => webCtx.webServer.register(pairingRoute),

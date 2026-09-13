@@ -6,6 +6,7 @@ import { CONNECT_PATH, type ConnectionInteractions } from './connect-protocol.ts
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
 import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import { isConfiguredAuthority } from './api-request-trust.ts'
+import { requestHeader } from './request-headers.ts'
 import type {
   BrowserPairing,
   ConnectionIndexRequest,
@@ -117,18 +118,9 @@ function processPairingBudget(owner: object): { failures: number } {
   return created
 }
 
-function header(
-  headers: ConnectionTrustRequest['headers'],
-  name: string,
-): string | undefined {
-  if (headers instanceof Headers) return headers.get(name) ?? undefined
-  const value = headers[name]
-  return typeof value === 'string' ? value : undefined
-}
-
 /** Protocol-scoped cookie audience; HTTP retains its existing authority-only spelling. */
 function requestAudience(headers: ConnectionTrustRequest['headers'], secure: boolean): string | undefined {
-  const host = header(headers, 'host')
+  const host = requestHeader(headers, 'host')
   if (host === undefined) return undefined
   try {
     const url = new URL(`${secure ? 'https:' : 'http:'}//${host}`)
@@ -331,6 +323,16 @@ export class BrowserAuth {
   }
 
   /**
+   * Whether the process-wide pairing budget is spent, so every further
+   * submission answers 429 until the process restarts.
+   * @returns true when no further PIN submissions can succeed in this process.
+   */
+  get pairingBudgetExhausted(): boolean {
+    const pairing = this.pairingState
+    return pairing !== undefined && pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts
+  }
+
+  /**
    * Add this process's launch token to the caller's application URL.
    * @param baseUrl - clean browser URL whose authority and mount are preserved.
    * @returns the same URL carrying the process token as its sole authentication input.
@@ -512,7 +514,7 @@ export class BrowserAuth {
 
   private authenticate(request: ConnectionTrustRequest, secure: boolean): CookiePayload | undefined {
     const authority = requestAudience(request.headers, secure)
-    const rawCookie = header(request.headers, 'cookie')
+    const rawCookie = requestHeader(request.headers, 'cookie')
     if (authority === undefined || rawCookie === undefined) return undefined
     const value = cookieValue(rawCookie, cookieName(authority))
     if (value === undefined) return undefined
@@ -557,6 +559,8 @@ export class BrowserAuth {
     res.writeHead(200, {
       'cache-control': 'no-store',
       'content-type': 'text/html; charset=utf-8',
+      'referrer-policy': 'no-referrer',
+      'x-frame-options': 'DENY',
     })
     res.end(PAIRING_PAGE)
   }
