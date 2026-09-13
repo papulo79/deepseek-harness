@@ -18,6 +18,7 @@ import { Peer } from './peer.ts'
 import type {
   PeerAdmission,
   ConnectionAdmission,
+  BrowserPairing,
   ConnectionIndexRequest,
   ConnectionIndexResponse,
   ConnectionFetchRoute,
@@ -192,6 +193,22 @@ export class HostConnectionService extends Service implements HostConnectionHand
    */
   authorizeIndex(request: ConnectionIndexRequest, response: ConnectionIndexResponse): boolean {
     return this.browserAuth.authorizeIndex(request, response, this.ctx.get('webServer')?.protocol === 'https:')
+  }
+
+  /** Process-local LAN pairing facts, or undefined when no pairing authority is configured. */
+  get pairing(): BrowserPairing | undefined {
+    return this.browserAuth.pairing
+  }
+
+  /** Exchange one submitted LAN pairing PIN for the browser-session cookie. */
+  authorizePairing(
+    request: ConnectionIndexRequest,
+    pin: string,
+    response: ConnectionIndexResponse,
+  ): boolean {
+    return this.browserAuth.authorizePairing(
+      request, pin, response, this.ctx.get('webServer')?.protocol === 'https:',
+    )
   }
 
   /** Add this process's launch token to the clean application URL. */

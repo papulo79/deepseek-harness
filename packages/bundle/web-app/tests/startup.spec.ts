@@ -65,6 +65,7 @@ export const apply = ctx => globalThis.__webStartupApply(ctx)
     '    port: !!js ctx.webStartup.port ?? 3080',
     '    publicUrl: !!js ctx.webStartup.publicUrl',
     '    trustedHosts: !!js ctx.webStartup.trustedHosts',
+    '    pairingHosts: !!js ctx.webStartup.pairingHosts',
     '    tls: !!js ctx.webStartup.tls',
     '- id: provider',
     `  name: ${pathToFileURL(join(dir, 'provider.mjs')).href}`,
@@ -101,6 +102,7 @@ describe('web command-line provider', () => {
       '--port', '8080',
       '--trusted-host', 'lab.internal', 'lab-2.internal',
       '--trusted-host', '10.0.0.9',
+      '--pairing-host', '10.0.0.9',
       '--tls-cert', 'fullchain.pem',
       '--tls-key', 'private-key.pem',
     ])
@@ -109,6 +111,7 @@ describe('web command-line provider', () => {
       openBrowser: false,
       port: 8080,
       trustedHosts: ['lab.internal', 'lab-2.internal', '10.0.0.9'],
+      pairingHosts: ['10.0.0.9'],
       tls: { certFile: 'fullchain.pem', keyFile: 'private-key.pem' },
     })
     expect(observed.readerConfig).toEqual(values)
@@ -127,12 +130,13 @@ describe('web command-line provider', () => {
 
   it('leaves deployment values to each consumer when flags omit them', async () => {
     const { values, observed } = await bootProvider([])
-    expect(values).toEqual({ openBrowser: true, trustedHosts: [] })
+    expect(values).toEqual({ openBrowser: true, trustedHosts: [], pairingHosts: [] })
     expect(observed.readerConfig).toEqual({
       host: '127.0.0.1',
       openBrowser: true,
       port: 3080,
       trustedHosts: [],
+      pairingHosts: [],
     })
   })
 
@@ -142,6 +146,7 @@ describe('web command-line provider', () => {
     expect(observed.out).toContain('--no-open')
     expect(observed.out).toContain('--public-url')
     expect(observed.out).toContain('--trusted-host')
+    expect(observed.out).toContain('--pairing-host')
     expect(values).toBeUndefined()
     expect(observed.readerConfig).toBeUndefined()
     expect(observed.exits).toEqual([0])
@@ -164,6 +169,7 @@ describe('web command-line provider', () => {
       openBrowser: true,
       publicUrl: 'https://web.example/ui',
       trustedHosts: ['lab.internal'],
+      pairingHosts: [],
     })
     expect(observed.readerConfig).toEqual({
       host: '127.0.0.1',
@@ -171,6 +177,7 @@ describe('web command-line provider', () => {
       port: 3080,
       publicUrl: 'https://web.example/ui',
       trustedHosts: ['lab.internal'],
+      pairingHosts: [],
     })
     expect(observed.exits).toEqual([])
   })
@@ -188,6 +195,14 @@ describe('web command-line provider', () => {
     // has to fail the invocation before any consumer activates.
     const { values, observed } = await bootProvider(['--public-url', '/web/ui'])
     expect(observed.out).toContain('error: --public-url must be an absolute http or https URL of the form http(s)://host[/prefix]')
+    expect(values).toBeUndefined()
+    expect(observed.readerConfig).toBeUndefined()
+    expect(observed.exits).toEqual([1])
+  })
+
+  it('rejects a pairing authority that is not explicitly trusted', async () => {
+    const { values, observed } = await bootProvider(['--pairing-host', '192.168.1.5'])
+    expect(observed.out).toContain('requires the same authority in --trusted-host')
     expect(values).toBeUndefined()
     expect(observed.readerConfig).toBeUndefined()
     expect(observed.exits).toEqual([1])
