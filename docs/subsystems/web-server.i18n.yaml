@@ -1,6 +1,16 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for web-server.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write docs/subsystems/web-server.md
-web-server.md: 6b36485e799f5b99aa2e337aecc0836cd6dcc61e
-web-server.zh.md: a124a6d928638d9f0edd69841ecd9aa4f1cdc3b1
+/http-server:
+  en: 8ddf00047d960062
+  zh: 79fa692e5c59e1c9
+/http-server/routes:
+  en: 940bc78642c990b0
+  zh: 901d2ba7e354a766
+/http-server/config:
+  en: 3a5d455111f22aa5
+  zh: ada897dc91bcef2e
+/http-server/the-service:
+  en: e304734ab2143438
+  zh: 065f9c2acbbb07ca
