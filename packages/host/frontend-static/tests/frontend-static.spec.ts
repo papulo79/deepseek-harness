@@ -231,6 +231,7 @@ describe('real Loader composition', () => {
   it('serves the LAN pairing page and exchanges its PIN for the session cookie', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition(['192.168.1.5'])
     const port = loaded.webServer.port
+    if (port === undefined) throw new Error('webserver did not bind a port')
     const pairing = loaded.connection.pairing
     expect(pairing?.pin).toMatch(/^\d{6}$/u)
     const pin = pairing!.pin
@@ -238,7 +239,7 @@ describe('real Loader composition', () => {
 
     const page = await lanRequest(port, 'GET', '/')
     expect(page).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
-    expect(page.body).toContain('<form method="post" action="/pair">')
+    expect(page.body).toContain('<form method="post" action="./pair">')
     expect(page.body).toContain('name="pin"')
     expect(page.body).not.toContain(pin)
     // An authority that is not the configured LAN literal keeps the 401.
