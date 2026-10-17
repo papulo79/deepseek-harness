@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Pablo=20De=20Andr=C3=A9s?= <pdeandres35@gmail.com>
+Date: Sun, 13 Sep 2026 15:35:07 +0200
+Subject: [PATCH 3/5] feat(web): bound LAN pairing guesses with a process-wide
+ budget
+
+A per-peer lockout alone leaves the six-digit PIN guessable by a peer set that
+rotates source addresses: five attempts per five minutes per address, and a
+local process has all of 127/8 to spend. `maxTotalFailedAttempts` (default 50)
+counts failed submissions across every peer and stops pairing once the budget
+is spent, so the guesses available against one process PIN are bounded however
+many addresses the attacker uses. Only a restart reopens pairing, which the 429
+body names.
+
+The budget is keyed by the root application context like the PIN, so a
+Connection hot reload cannot hand an attacker a fresh budget for a PIN the
+operator already read.
+---
+ .../2026-09-10-lan-mobile-pairing.i18n.yaml   |  4 +-
+ .../2026-09-10-lan-mobile-pairing.md          |  2 +-
+ .../2026-09-10-lan-mobile-pairing.zh.md       |  2 +-
+ .../client/connection/src/browser-auth.ts     | 42 +++++++++++++++----
+ packages/client/connection/src/index.ts       | 11 +++++
+ .../tests/browser-auth.host.spec.ts           |  1 +
+ .../connection/tests/node-half.host.spec.ts   | 33 +++++++++++++++
+ 7 files changed, 84 insertions(+), 11 deletions(-)
+
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+index 497a4c37f8..28d4cc04c7 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+-2026-09-10-lan-mobile-pairing.md: 68f8afe9f138dc2b5b372eba77c48b3b1c9c050d
+-2026-09-10-lan-mobile-pairing.zh.md: f8a81a553e386e15565989a0212def9ca254d0e0
++2026-09-10-lan-mobile-pairing.md: 22e4fe7b58506393eee54b193bb4c0a6622f4e77
++2026-09-10-lan-mobile-pairing.zh.md: baf35c4db20355777842092b377579ff4cf39187
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+index 68f8afe9f1..22e4fe7b58 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+@@ -12,7 +12,7 @@ The Web GUI began as a loopback-only surface: `dsh web` bound `127.0.0.1`, and t
+ 
+ `dsh web --host 0.0.0.0` is a supported, explicit opt-in. Loopback remains the default, and the CLI adds no host validation of its own: the parsed value reaches the webserver row, whose schemastery `host` literal union is the single validity source, so any other value fails the load loudly. After the server binds, the Web runtime samples the machine's non-internal IPv4 addresses once, adds them to the `/api` Host/Origin fence, and prints them as a clean LAN URL next to a six-digit PIN; the loopback URL keeps the process token and its existing exchange.
+ 
+-`dsh-client-connection` owns pairing because it already owns browser authentication. With `config.pairing.authorities` non-empty it mints one six-digit PIN per process, retained by the root application context across Connection hot reloads, and registers an exact `POST /pair` route. An unauthenticated `GET` for the dist root whose Host matches a pairing authority receives a minimal HTML form containing no PIN; every other unauthenticated index request keeps the plain 401. The route applies the Host/Origin fence first, caps the body at 1024 bytes, requires exactly one `pin` field in an `application/x-www-form-urlencoded` body, and compares it with the existing constant-time comparison. A match mints the same signed, authority-bound cookie as the local token exchange, so a paired phone and the local browser converge on one authentication path. Five failed submissions from one peer address (`maxFailedAttempts`) lock that address out for five minutes (`lockoutMilliseconds`), during which it receives 429 without a PIN check.
++`dsh-client-connection` owns pairing because it already owns browser authentication. With `config.pairing.authorities` non-empty it mints one six-digit PIN per process, retained by the root application context across Connection hot reloads, and registers an exact `POST /pair` route. An unauthenticated `GET` for the dist root whose Host matches a pairing authority receives a minimal HTML form containing no PIN; every other unauthenticated index request keeps the plain 401. The route applies the Host/Origin fence first, caps the body at 1024 bytes, requires exactly one `pin` field in an `application/x-www-form-urlencoded` body, and compares it with the existing constant-time comparison. A match mints the same signed, authority-bound cookie as the local token exchange, so a paired phone and the local browser converge on one authentication path. Five failed submissions from one peer address (`maxFailedAttempts`) lock that address out for five minutes (`lockoutMilliseconds`), during which it receives 429 without a PIN check; `maxTotalFailedAttempts` (default 50) failures from every peer together stop pairing until the process restarts, which bounds a peer set that rotates source addresses.
+ 
+ The Web bundle passes `ctx.webRuntime.lanAddresses` as the pairing authorities, so pairing exists exactly when the CLI bound all interfaces and at least one LAN address was discovered. The Web runtime prints the PIN only when both the LAN URL and `ctx.connection.pairing` exist, and the local token URL is never replaced.
+ 
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+index f8a81a553e..baf35c4db2 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+@@ -12,7 +12,7 @@ Web GUI 最初只是 loopback 表层：`dsh web` 绑定 `127.0.0.1`，CLI 直接
+ 
+ `dsh web --host 0.0.0.0` 是受支持且明确的主动选择。loopback 仍是默认值，CLI 本身不添加主机校验：解析出的值直接写入 webserver 配置项，其 schemastery `host` 字面量联合类型是唯一有效性真源，其他任何值都会让加载显式失败。服务器完成绑定后，Web 运行时只采样一次本机所有非 internal 的 IPv4 地址，把它们加入 `/api` 的 Host/Origin 栅栏，并以干净的 LAN URL 加六位 PIN 的形式打印；loopback URL 仍保留进程 token 及其原有交换流程。
+ 
+-`dsh-client-connection` 负责配对，因为它本就负责浏览器认证。当 `config.pairing.authorities` 非空时，它为每个进程生成一个六位 PIN（由根应用上下文持有，可跨 Connection 热重载保留），并注册精确的 `POST /pair` 路由。Host 与配对 authority 匹配、对 dist 根路径发起的未认证 `GET` 会收到一个不含 PIN 的极简 HTML 表单；其他未认证的 index 请求仍得到普通的 401。该路由先应用 Host/Origin 栅栏，把请求体限制在 1024 字节，要求 `application/x-www-form-urlencoded` 请求体中恰好有一个 `pin` 字段，并使用现有的恒定时间比较进行校验。比对成功即签发与本地 token 交换相同的、签名且绑定 authority 的 cookie，因此已配对的手机与本地浏览器汇聚到同一条认证路径。同一对端地址失败五次（`maxFailedAttempts`）后，该地址会被锁定五分钟（`lockoutMilliseconds`），期间收到 429 且不校验 PIN。
++`dsh-client-connection` 负责配对，因为它本就负责浏览器认证。当 `config.pairing.authorities` 非空时，它为每个进程生成一个六位 PIN（由根应用上下文持有，可跨 Connection 热重载保留），并注册精确的 `POST /pair` 路由。Host 与配对 authority 匹配、对 dist 根路径发起的未认证 `GET` 会收到一个不含 PIN 的极简 HTML 表单；其他未认证的 index 请求仍得到普通的 401。该路由先应用 Host/Origin 栅栏，把请求体限制在 1024 字节，要求 `application/x-www-form-urlencoded` 请求体中恰好有一个 `pin` 字段，并使用现有的恒定时间比较进行校验。比对成功即签发与本地 token 交换相同的、签名且绑定 authority 的 cookie，因此已配对的手机与本地浏览器汇聚到同一条认证路径。同一对端地址失败五次（`maxFailedAttempts`）后，该地址会被锁定五分钟（`lockoutMilliseconds`），期间收到 429 且不校验 PIN；所有对端合计失败 `maxTotalFailedAttempts` 次（默认 50）后配对会停止，直到进程重启，从而约束轮换源地址的对端集合。
+ 
+ Web 组合把 `ctx.webRuntime.lanAddresses` 作为配对 authority 传入，因此只有 CLI 绑定了所有接口且至少探测到一个 LAN 地址时才存在配对。仅当 LAN URL 与 `ctx.connection.pairing` 同时存在时，Web 运行时才打印 PIN，并且绝不替换本地 token URL。
+ 
+diff --git a/packages/client/connection/src/browser-auth.ts b/packages/client/connection/src/browser-auth.ts
+index 6274f65e4b..7475e0c5b0 100644
+--- a/packages/client/connection/src/browser-auth.ts
++++ b/packages/client/connection/src/browser-auth.ts
+@@ -23,6 +23,7 @@ const STORED_SECRET_VERSION = 1
+ const BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/
+ const PROCESS_LAUNCH_TOKENS = new WeakMap<object, string>()
+ const PROCESS_PAIRING_PINS = new WeakMap<object, string>()
++const PROCESS_PAIRING_BUDGETS = new WeakMap<object, { failures: number }>()
+ const PAIRING_PIN_DIGITS = 6
+ const PAIRING_PIN_LIMIT = 10 ** PAIRING_PIN_DIGITS
+ 
+@@ -34,6 +35,8 @@ export interface BrowserPairingPolicy {
+   readonly maxFailedAttempts: number
+   /** Milliseconds one locked peer address stays rejected. */
+   readonly lockoutMilliseconds: number
++  /** Failed submissions from every peer together before pairing stops until the process exits. */
++  readonly maxTotalFailedAttempts: number
+ }
+ 
+ /** One peer address's failed PIN submissions and lock state. */
+@@ -101,6 +104,19 @@ function processPairingPin(owner: object): string {
+   return created
+ }
+ 
++/**
++ * The process's spent pairing guesses. Keyed like the PIN so a Connection hot
++ * reload cannot hand an attacker a fresh budget for a PIN the operator already
++ * read; the count survives until the process exits.
++ */
++function processPairingBudget(owner: object): { failures: number } {
++  const existing = PROCESS_PAIRING_BUDGETS.get(owner)
++  if (existing !== undefined) return existing
++  const created = { failures: 0 }
++  PROCESS_PAIRING_BUDGETS.set(owner, created)
++  return created
++}
++
+ function header(
+   headers: ConnectionTrustRequest['headers'],
+   name: string,
+@@ -266,7 +282,11 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
+ export class BrowserAuth {
+   private readonly launchToken: string
+   private readonly maxAgeMilliseconds: number
+-  private readonly pairingState: { policy: BrowserPairingPolicy; pin: string } | undefined
++  private readonly pairingState: {
++    policy: BrowserPairingPolicy
++    pin: string
++    budget: { failures: number }
++  } | undefined
+   private readonly pairingAttempts = new Map<string, PairingAttempts>()
+ 
+   private constructor(
+@@ -278,7 +298,7 @@ export class BrowserAuth {
+     this.launchToken = processLaunchToken(processOwner)
+     this.pairingState = policy === undefined
+       ? undefined
+-      : { policy, pin: processPairingPin(processOwner) }
++      : { policy, pin: processPairingPin(processOwner), budget: processPairingBudget(processOwner) }
+     this.maxAgeMilliseconds = maxAgeDays * DAY_MILLISECONDS
+     if (!Number.isSafeInteger(this.maxAgeMilliseconds)
+       || !Number.isSafeInteger(Date.now() + this.maxAgeMilliseconds)) {
+@@ -414,10 +434,13 @@ export class BrowserAuth {
+    * peer address locked by earlier failures receives 429 without a PIN check;
+    * a wrong PIN extends that peer's failure streak; the correct PIN clears the
+    * streak and mints the same authority-bound cookie as the token exchange.
+-   * The caller MUST apply the Host/Origin trust fence first: this method admits
+-   * any authority the policy names, and the fence is what stops a cross-site
+-   * page from spending a peer's attempt budget. The registered `/pair` route is
+-   * the only caller.
++   * A process-wide budget bounds the guesses every peer together may spend, so
++   * a fresh source address resets the streak but not the budget: once it is
++   * spent, the correct PIN is refused too and only a process restart reopens
++   * pairing. The caller MUST apply the Host/Origin trust fence first: this
++   * method admits any authority the policy names, and the fence is what stops a
++   * cross-site page from spending a peer's attempt budget. The registered
++   * `/pair` route is the only caller.
+    * @param req - pairing request facts including the TCP peer address.
+    * @param pin - submitted six-digit PIN.
+    * @param res - response this exchange owns for every outcome.
+@@ -438,6 +461,10 @@ export class BrowserAuth {
+       this.writePairingRejection(res, 401)
+       return false
+     }
++    if (pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts) {
++      this.writePairingRejection(res, 429)
++      return false
++    }
+     const attempts = this.pairingAttempts.get(peer)
+     if (attempts !== undefined && attempts.lockedUntil > Date.now()) {
+       this.writePairingRejection(res, 429)
+@@ -451,6 +478,7 @@ export class BrowserAuth {
+       return false
+     }
+     const failures = (this.pairingAttempts.get(peer)?.failures ?? 0) + 1
++    pairing.budget.failures += 1
+     this.pairingAttempts.set(peer, {
+       failures,
+       lockedUntil: failures >= pairing.policy.maxFailedAttempts
+@@ -539,7 +567,7 @@ export class BrowserAuth {
+       'content-type': 'text/plain; charset=utf-8',
+     })
+     res.end(status === 429
+-      ? 'too many pairing attempts; wait before trying again.\n'
++      ? 'too many pairing attempts; wait before trying again, or restart dsh web to mint a new PIN.\n'
+       : 'dsh web pairing rejected; check the PIN printed by dsh web.\n')
+   }
+ 
+diff --git a/packages/client/connection/src/index.ts b/packages/client/connection/src/index.ts
+index 7dc3047c5d..a1d9d5ceb0 100644
+--- a/packages/client/connection/src/index.ts
++++ b/packages/client/connection/src/index.ts
+@@ -90,6 +90,9 @@ const DEFAULT_MAX_PAIRING_ATTEMPTS = 5
+ /** Milliseconds one locked peer address stays rejected. */
+ const DEFAULT_PAIRING_LOCKOUT_MILLISECONDS = 300_000
+ 
++/** Failed PIN submissions from every peer together before pairing stops until restart. */
++const DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS = 50
++
+ /**
+  * LAN pairing policy: browsers arriving on these authorities receive the PIN
+  * form instead of the 401 response. An empty authority list disables both the
+@@ -102,12 +105,19 @@ export interface ConnectionPairingConfig {
+   maxFailedAttempts?: number
+   /** Milliseconds one locked peer address stays rejected. @default 300000 */
+   lockoutMilliseconds?: number
++  /**
++   * Failed submissions from every peer together before pairing stops until the
++   * process restarts. Bounds what a set of source addresses can spend between
++   * them, which a per-peer lockout alone cannot. @default 50
++   */
++  maxTotalFailedAttempts?: number
+ }
+ 
+ const ConnectionPairingConfigSchema: z<ConnectionPairingConfig> = z.object({
+   authorities: z.array(String).default([]),
+   maxFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_ATTEMPTS),
+   lockoutMilliseconds: z.natural().min(1).default(DEFAULT_PAIRING_LOCKOUT_MILLISECONDS),
++  maxTotalFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS),
+ })
+ 
+ /** Resolve a loaded pairing config into the policy BrowserAuth enforces. */
+@@ -117,6 +127,7 @@ function resolvePairing(config: ConnectionPairingConfig | undefined): BrowserPai
+     authorities: config.authorities,
+     maxFailedAttempts: config.maxFailedAttempts ?? DEFAULT_MAX_PAIRING_ATTEMPTS,
+     lockoutMilliseconds: config.lockoutMilliseconds ?? DEFAULT_PAIRING_LOCKOUT_MILLISECONDS,
++    maxTotalFailedAttempts: config.maxTotalFailedAttempts ?? DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS,
+   }
+ }
+ 
+diff --git a/packages/client/connection/tests/browser-auth.host.spec.ts b/packages/client/connection/tests/browser-auth.host.spec.ts
+index 4e1910dacb..21019306e0 100644
+--- a/packages/client/connection/tests/browser-auth.host.spec.ts
++++ b/packages/client/connection/tests/browser-auth.host.spec.ts
+@@ -87,6 +87,7 @@ function pairingPolicy(overrides?: Partial<BrowserPairingPolicy>): BrowserPairin
+     authorities: ['192.168.1.5'],
+     maxFailedAttempts: 5,
+     lockoutMilliseconds: 300_000,
++    maxTotalFailedAttempts: 50,
+     ...overrides,
+   }
+ }
+diff --git a/packages/client/connection/tests/node-half.host.spec.ts b/packages/client/connection/tests/node-half.host.spec.ts
+index f67beb6125..f43e386f68 100644
+--- a/packages/client/connection/tests/node-half.host.spec.ts
++++ b/packages/client/connection/tests/node-half.host.spec.ts
+@@ -801,6 +801,39 @@ describe('connection node half', () => {
+     }
+   })
+ 
++  it('stops pairing for every peer once the process-wide failure budget is spent', async () => {
++    const { routes, connection, dispose } = await mounted({
++      trustedHosts: ['192.168.1.5'],
++      pairing: {
++        authorities: ['192.168.1.5'],
++        maxFailedAttempts: 100,
++        lockoutMilliseconds: 60_000,
++        maxTotalFailedAttempts: 2,
++      },
++    })
++    try {
++      const route = routes.find(candidate => candidate.path === '/pair')!
++      const pin = connection.pairing?.pin
++      if (pin === undefined) throw new Error('pairing PIN was not published')
++      const wrong = pin === '000000' ? '111111' : '000000'
++      for (const peer of ['192.168.1.10', '192.168.1.11']) {
++        const denied = fakeResponse()
++        await route.handler(fakePairPost({ host: '192.168.1.5' }, `pin=${wrong}`, peer), denied.response)
++        expect([peer, denied.state.status]).toEqual([peer, 401])
++      }
++      // A third address spends none of its own streak, and the correct PIN is
++      // refused too: only a restart reopens pairing.
++      const exhausted = fakeResponse()
++      await route.handler(
++        fakePairPost({ host: '192.168.1.5' }, `pin=${pin}`, '192.168.1.12'),
++        exhausted.response,
++      )
++      expect(exhausted.state).toMatchObject({ status: 429, headers: { 'cache-control': 'no-store' } })
++    } finally {
++      await dispose()
++    }
++  })
++
+   it('rejects an empty or non-numeric PIN and still admits the correct one', async () => {
+     const { routes, connection, dispose } = await mounted({
+       trustedHosts: ['192.168.1.5'],

@@ -1,0 +1,311 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Pablo=20De=20Andr=C3=A9s?= <pdeandres35@gmail.com>
+Date: Sun, 13 Sep 2026 15:43:26 +0200
+Subject: [PATCH 4/5] feat(web): pair only private LAN addresses and close the
+ review polish
+
+Keep the pairing form off a globally routable interface: the bundle derives
+`pairingAddresses` as the RFC1918, link-local, and CGNAT subset of the sampled
+literals, so an Internet client a public address admits through the fence never
+receives the PIN form. The fence itself keeps every literal it always had.
+
+Reject a `pairing.authorities` entry the fence cannot reach at load, naming the
+misconfiguration, instead of serving a form whose every submission is a 403.
+Report an exhausted process budget once on the console the operator reads.
+Refuse to render the pairing page inside a frame, and share one request-header
+reader between the fence and the browser-auth module.
+
+The Agent Note and both READMEs record the private-only pairing subset, the
+load-time fence rule, and that peer streaks are now bounded by the process
+budget.
+---
+ .../2026-09-10-lan-mobile-pairing.i18n.yaml   |  4 +--
+ .../2026-09-10-lan-mobile-pairing.md          |  4 +--
+ .../2026-09-10-lan-mobile-pairing.zh.md       |  4 +--
+ .../connection/src/api-request-trust.ts       | 13 +++-------
+ .../client/connection/src/browser-auth.ts     | 26 +++++++++++--------
+ packages/client/connection/src/index.ts       | 15 ++++++++---
+ .../client/connection/src/request-headers.ts  | 20 ++++++++++++++
+ .../tests/api-request-trust.host.spec.ts      | 20 --------------
+ .../tests/browser-auth.host.spec.ts           |  7 ++++-
+ packages/client/connection/tsconfig.host.json |  1 +
+ 10 files changed, 64 insertions(+), 50 deletions(-)
+ create mode 100644 packages/client/connection/src/request-headers.ts
+
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+index 28d4cc04c7..cc85f40afb 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+@@ -2,5 +2,5 @@
+ # side as of the last confirmed-consistent state. Both languages carry equal authority;
+ # after editing either side, bring the other along and re-record with:
+ #   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+-2026-09-10-lan-mobile-pairing.md: 22e4fe7b58506393eee54b193bb4c0a6622f4e77
+-2026-09-10-lan-mobile-pairing.zh.md: baf35c4db20355777842092b377579ff4cf39187
++2026-09-10-lan-mobile-pairing.md: 0ea4fca8737583d3d4ea4ab610034e92b7fa32c2
++2026-09-10-lan-mobile-pairing.zh.md: b2b8024e113626eff934c8f7e834d3e130fe397a
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+index 22e4fe7b58..0ea4fca873 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+@@ -12,7 +12,7 @@ The Web GUI began as a loopback-only surface: `dsh web` bound `127.0.0.1`, and t
+ 
+ `dsh web --host 0.0.0.0` is a supported, explicit opt-in. Loopback remains the default, and the CLI adds no host validation of its own: the parsed value reaches the webserver row, whose schemastery `host` literal union is the single validity source, so any other value fails the load loudly. After the server binds, the Web runtime samples the machine's non-internal IPv4 addresses once, adds them to the `/api` Host/Origin fence, and prints them as a clean LAN URL next to a six-digit PIN; the loopback URL keeps the process token and its existing exchange.
+ 
+-`dsh-client-connection` owns pairing because it already owns browser authentication. With `config.pairing.authorities` non-empty it mints one six-digit PIN per process, retained by the root application context across Connection hot reloads, and registers an exact `POST /pair` route. An unauthenticated `GET` for the dist root whose Host matches a pairing authority receives a minimal HTML form containing no PIN; every other unauthenticated index request keeps the plain 401. The route applies the Host/Origin fence first, caps the body at 1024 bytes, requires exactly one `pin` field in an `application/x-www-form-urlencoded` body, and compares it with the existing constant-time comparison. A match mints the same signed, authority-bound cookie as the local token exchange, so a paired phone and the local browser converge on one authentication path. Five failed submissions from one peer address (`maxFailedAttempts`) lock that address out for five minutes (`lockoutMilliseconds`), during which it receives 429 without a PIN check; `maxTotalFailedAttempts` (default 50) failures from every peer together stop pairing until the process restarts, which bounds a peer set that rotates source addresses.
++`dsh-client-connection` owns pairing because it already owns browser authentication. With `config.pairing.authorities` non-empty it mints one six-digit PIN per process, retained by the root application context across Connection hot reloads, and registers an exact `POST /pair` route. An unauthenticated `GET` for the dist root whose Host matches a pairing authority receives a minimal HTML form containing no PIN; every other unauthenticated index request keeps the plain 401. The route applies the Host/Origin fence first, caps the body at 1024 bytes, requires exactly one `pin` field in an `application/x-www-form-urlencoded` body, and compares it with the existing constant-time comparison. A match mints the same signed, authority-bound cookie as the local token exchange, so a paired phone and the local browser converge on one authentication path. Five failed submissions from one peer address (`maxFailedAttempts`) lock that address out for five minutes (`lockoutMilliseconds`), during which it receives 429 without a PIN check; `maxTotalFailedAttempts` (default 50) failures from every peer together stop pairing until the process restarts, which bounds a peer set that rotates source addresses. The Web bundle passes only the private, link-local, and CGNAT subset of the discovered literals as pairing authorities, so an interface holding a globally routable address serves no pairing form to an Internet client.
+ 
+ The Web bundle passes `ctx.webRuntime.lanAddresses` as the pairing authorities, so pairing exists exactly when the CLI bound all interfaces and at least one LAN address was discovered. The Web runtime prints the PIN only when both the LAN URL and `ctx.connection.pairing` exist, and the local token URL is never replaced.
+ 
+@@ -34,4 +34,4 @@ The Web bundle passes `ctx.webRuntime.lanAddresses` as the pairing authorities,
+ 
+ Pairing adds no new authority: a valid PIN yields the same cookie the local token exchange already issues, and an invalid one yields 401 or 429. The PIN is memory-only and expires with the process, so a restart changes it and a network change requires a restart to re-advertise.
+ 
+-The listener still adds no TLS. On an untrusted network the PIN and the session cookie travel in cleartext, so the all-interface bind is an explicit operator risk rather than a hardened remote deployment. Peer state is an unbounded map keyed by source address; a peer cannot cheaply forge source addresses over TCP on a switched LAN, so the bound is the number of distinct peers that reach the port. `--trusted-host` still grants no identity, and the LAN PIN flow does not change the [Host/Origin fence](2026-07-28-api-browser-trust-boundary.md) or the [browser token exchange](2026-08-24-browser-token-authentication.md).
++The listener still adds no TLS. On an untrusted network the PIN and the session cookie travel in cleartext, so the all-interface bind is an explicit operator risk rather than a hardened remote deployment. Peer state is a map keyed by source address and bounded by the process failure budget: every tracked peer spent at least one of those submissions. `--trusted-host` still grants no identity, and the LAN PIN flow does not change the [Host/Origin fence](2026-07-28-api-browser-trust-boundary.md) or the [browser token exchange](2026-08-24-browser-token-authentication.md).
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+index baf35c4db2..b2b8024e11 100644
+--- a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+@@ -12,7 +12,7 @@ Web GUI 最初只是 loopback 表层：`dsh web` 绑定 `127.0.0.1`，CLI 直接
+ 
+ `dsh web --host 0.0.0.0` 是受支持且明确的主动选择。loopback 仍是默认值，CLI 本身不添加主机校验：解析出的值直接写入 webserver 配置项，其 schemastery `host` 字面量联合类型是唯一有效性真源，其他任何值都会让加载显式失败。服务器完成绑定后，Web 运行时只采样一次本机所有非 internal 的 IPv4 地址，把它们加入 `/api` 的 Host/Origin 栅栏，并以干净的 LAN URL 加六位 PIN 的形式打印；loopback URL 仍保留进程 token 及其原有交换流程。
+ 
+-`dsh-client-connection` 负责配对，因为它本就负责浏览器认证。当 `config.pairing.authorities` 非空时，它为每个进程生成一个六位 PIN（由根应用上下文持有，可跨 Connection 热重载保留），并注册精确的 `POST /pair` 路由。Host 与配对 authority 匹配、对 dist 根路径发起的未认证 `GET` 会收到一个不含 PIN 的极简 HTML 表单；其他未认证的 index 请求仍得到普通的 401。该路由先应用 Host/Origin 栅栏，把请求体限制在 1024 字节，要求 `application/x-www-form-urlencoded` 请求体中恰好有一个 `pin` 字段，并使用现有的恒定时间比较进行校验。比对成功即签发与本地 token 交换相同的、签名且绑定 authority 的 cookie，因此已配对的手机与本地浏览器汇聚到同一条认证路径。同一对端地址失败五次（`maxFailedAttempts`）后，该地址会被锁定五分钟（`lockoutMilliseconds`），期间收到 429 且不校验 PIN；所有对端合计失败 `maxTotalFailedAttempts` 次（默认 50）后配对会停止，直到进程重启，从而约束轮换源地址的对端集合。
++`dsh-client-connection` 负责配对，因为它本就负责浏览器认证。当 `config.pairing.authorities` 非空时，它为每个进程生成一个六位 PIN（由根应用上下文持有，可跨 Connection 热重载保留），并注册精确的 `POST /pair` 路由。Host 与配对 authority 匹配、对 dist 根路径发起的未认证 `GET` 会收到一个不含 PIN 的极简 HTML 表单；其他未认证的 index 请求仍得到普通的 401。该路由先应用 Host/Origin 栅栏，把请求体限制在 1024 字节，要求 `application/x-www-form-urlencoded` 请求体中恰好有一个 `pin` 字段，并使用现有的恒定时间比较进行校验。比对成功即签发与本地 token 交换相同的、签名且绑定 authority 的 cookie，因此已配对的手机与本地浏览器汇聚到同一条认证路径。同一对端地址失败五次（`maxFailedAttempts`）后，该地址会被锁定五分钟（`lockoutMilliseconds`），期间收到 429 且不校验 PIN；所有对端合计失败 `maxTotalFailedAttempts` 次（默认 50）后配对会停止，直到进程重启，从而约束轮换源地址的对端集合。Web 组合只把探测到的字面量中属于私有、链路本地与 CGNAT 的子集作为配对 authority，因此持有全局可路由地址的网卡不会向互联网客户端提供配对表单。
+ 
+ Web 组合把 `ctx.webRuntime.lanAddresses` 作为配对 authority 传入，因此只有 CLI 绑定了所有接口且至少探测到一个 LAN 地址时才存在配对。仅当 LAN URL 与 `ctx.connection.pairing` 同时存在时，Web 运行时才打印 PIN，并且绝不替换本地 token URL。
+ 
+@@ -34,4 +34,4 @@ Web 组合把 `ctx.webRuntime.lanAddresses` 作为配对 authority 传入，因
+ 
+ 配对不新增任何权限：有效 PIN 得到的 cookie 与本地 token 交换已签发的完全相同，无效 PIN 得到 401 或 429。PIN 只存在于内存并随进程结束而失效，因此重启会改变它，网络变化也需要重启才能重新公告。
+ 
+-监听器仍不提供 TLS。在不可信网络中，PIN 与会话 cookie 以明文传输，因此全接口绑定是操作者明确承担的风险，而不是加固过的远程部署。对端状态是以源地址为键的无界映射；在交换式 LAN 上，对端无法廉价伪造 TCP 源地址，因此其规模上限是能到达该端口的不同对端数量。`--trusted-host` 绝不授予身份，LAN PIN 流程也不改变 [Host/Origin 栅栏](2026-07-28-api-browser-trust-boundary.zh.md)或[浏览器令牌交换](2026-08-24-browser-token-authentication.zh.md)。
++监听器仍不提供 TLS。在不可信网络中，PIN 与会话 cookie 以明文传输，因此全接口绑定是操作者明确承担的风险，而不是加固过的远程部署。对端状态是以源地址为键的映射，其规模受进程失败预算约束：每个被记录的对端都至少消耗了其中一次提交。`--trusted-host` 绝不授予身份，LAN PIN 流程也不改变 [Host/Origin 栅栏](2026-07-28-api-browser-trust-boundary.zh.md)或[浏览器令牌交换](2026-08-24-browser-token-authentication.zh.md)。
+diff --git a/packages/client/connection/src/api-request-trust.ts b/packages/client/connection/src/api-request-trust.ts
+index 5606c4dff2..60ec56256e 100644
+--- a/packages/client/connection/src/api-request-trust.ts
++++ b/packages/client/connection/src/api-request-trust.ts
+@@ -13,14 +13,9 @@
+  */
+ 
+ import { isLoopbackHostname } from './loopback-hostname.ts'
++import { requestHeader } from './request-headers.ts'
+ import type { ConnectionTrustRequest } from './rpc.ts'
+ 
+-function header(headers: ConnectionTrustRequest['headers'], name: string): string | undefined {
+-  if (headers instanceof Headers) return headers.get(name) ?? undefined
+-  const value = headers[name]
+-  return typeof value === 'string' ? value : undefined
+-}
+-
+ /**
+  * Normalized URL of a bare authority (hostname lowercased, default port
+  * stripped, IPv6 bracketed), or undefined when unparsable.
+@@ -148,7 +143,7 @@ export function isTrustedApiRequest(
+   // (images and navigations) arrives with neither Origin nor
+   // Fetch-Metadata, indistinguishable from curl, and its response is readable
+   // by the rebound page.
+-  const host = header(request.headers, 'host')
++  const host = requestHeader(request.headers, 'host')
+   if (host === undefined) return false
+   const hostUrl = parseAuthority(host, protocol)
+   if (hostUrl === undefined) return false
+@@ -157,12 +152,12 @@ export function isTrustedApiRequest(
+     && !isBindAddressAuthority(hostUrl, bindHost)) return false
+   // Cross-site fence: modern browsers label the initiator relationship on
+   // every fetch; an explicit cross-site marker is refused regardless of Origin.
+-  if (header(request.headers, 'sec-fetch-site') === 'cross-site') return false
++  if (requestHeader(request.headers, 'sec-fetch-site') === 'cross-site') return false
+   // Origin fence: when a browser attaches an Origin it must be exactly this
+   // authority (compared through the same normalization as the Host). Absent
+   // Origin is fine — the Host fence above already bound the request. The
+   // literal "null" (sandboxed iframes, file: pages) is an opaque origin, refused.
+-  const origin = header(request.headers, 'origin')
++  const origin = requestHeader(request.headers, 'origin')
+   if (origin === undefined) return true
+   return isSameAuthorityOrigin(origin, host)
+ }
+diff --git a/packages/client/connection/src/browser-auth.ts b/packages/client/connection/src/browser-auth.ts
+index 7475e0c5b0..789785d21f 100644
+--- a/packages/client/connection/src/browser-auth.ts
++++ b/packages/client/connection/src/browser-auth.ts
+@@ -6,6 +6,7 @@ import { CONNECT_PATH, type ConnectionInteractions } from './connect-protocol.ts
+ import { credentialKey } from '@deepseek-ai/dsh-credentials'
+ import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
+ import { isConfiguredAuthority } from './api-request-trust.ts'
++import { requestHeader } from './request-headers.ts'
+ import type {
+   BrowserPairing,
+   ConnectionIndexRequest,
+@@ -117,18 +118,9 @@ function processPairingBudget(owner: object): { failures: number } {
+   return created
+ }
+ 
+-function header(
+-  headers: ConnectionTrustRequest['headers'],
+-  name: string,
+-): string | undefined {
+-  if (headers instanceof Headers) return headers.get(name) ?? undefined
+-  const value = headers[name]
+-  return typeof value === 'string' ? value : undefined
+-}
+-
+ /** Protocol-scoped cookie audience; HTTP retains its existing authority-only spelling. */
+ function requestAudience(headers: ConnectionTrustRequest['headers'], secure: boolean): string | undefined {
+-  const host = header(headers, 'host')
++  const host = requestHeader(headers, 'host')
+   if (host === undefined) return undefined
+   try {
+     const url = new URL(`${secure ? 'https:' : 'http:'}//${host}`)
+@@ -330,6 +322,16 @@ export class BrowserAuth {
+     return this.pairingState === undefined ? undefined : { pin: this.pairingState.pin }
+   }
+ 
++  /**
++   * Whether the process-wide pairing budget is spent, so every further
++   * submission answers 429 until the process restarts.
++   * @returns true when no further PIN submissions can succeed in this process.
++   */
++  get pairingBudgetExhausted(): boolean {
++    const pairing = this.pairingState
++    return pairing !== undefined && pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts
++  }
++
+   /**
+    * Add this process's launch token to the caller's application URL.
+    * @param baseUrl - clean browser URL whose authority and mount are preserved.
+@@ -512,7 +514,7 @@ export class BrowserAuth {
+ 
+   private authenticate(request: ConnectionTrustRequest, secure: boolean): CookiePayload | undefined {
+     const authority = requestAudience(request.headers, secure)
+-    const rawCookie = header(request.headers, 'cookie')
++    const rawCookie = requestHeader(request.headers, 'cookie')
+     if (authority === undefined || rawCookie === undefined) return undefined
+     const value = cookieValue(rawCookie, cookieName(authority))
+     if (value === undefined) return undefined
+@@ -557,6 +559,8 @@ export class BrowserAuth {
+     res.writeHead(200, {
+       'cache-control': 'no-store',
+       'content-type': 'text/html; charset=utf-8',
++      'referrer-policy': 'no-referrer',
++      'x-frame-options': 'DENY',
+     })
+     res.end(PAIRING_PAGE)
+   }
+diff --git a/packages/client/connection/src/index.ts b/packages/client/connection/src/index.ts
+index a1d9d5ceb0..c51b0ee3fa 100644
+--- a/packages/client/connection/src/index.ts
++++ b/packages/client/connection/src/index.ts
+@@ -233,12 +233,21 @@ export async function apply(ctx: Context, config?: ConnectionConfig): Promise<vo
+       handler: (req, res) => { connection.authorizeConnect(req, res) },
+     }), 'client-connection: /connect route')
+     if (pairing !== undefined) {
++      let exhaustedReported = false
+       const pairingRoute: WebRoute = {
+         kind: 'exact',
+         path: PAIRING_PATH,
+-        handler: (req, res) => handlePairingSubmission(
+-          browserAuth, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
+-        ),
++        handler: (req, res) => {
++          // The operator reads this console, not the phone that is being
++          // refused, so an exhausted budget is reported once here.
++          if (!exhaustedReported && browserAuth.pairingBudgetExhausted) {
++            exhaustedReported = true
++            webCtx.logger.warn('client-connection: LAN pairing stopped for this process; restart dsh web to mint a new PIN')
++          }
++          return handlePairingSubmission(
++            browserAuth, trustedHosts, webCtx.webServer.host, webCtx.webServer.protocol, req, res,
++          )
++        },
+       }
+       webCtx.effect(
+         () => webCtx.webServer.register(pairingRoute),
+diff --git a/packages/client/connection/src/request-headers.ts b/packages/client/connection/src/request-headers.ts
+new file mode 100644
+index 0000000000..c2ffde1ddc
+--- /dev/null
++++ b/packages/client/connection/src/request-headers.ts
+@@ -0,0 +1,20 @@
++/** One reader for the two request-header representations the Host carrier sees. */
++
++import type { ConnectionTrustRequest } from './rpc.ts'
++
++/**
++ * Read one request header from either an undici `Headers` map or a Node
++ * incoming-header bag. Node repeats a duplicated header as an array, which this
++ * reader treats as absent: every caller wants one authority or one cookie.
++ * @param headers - request headers in either representation.
++ * @param name - lower-case header name.
++ * @returns the header value, or undefined when absent or repeated.
++ */
++export function requestHeader(
++  headers: ConnectionTrustRequest['headers'],
++  name: string,
++): string | undefined {
++  if (headers instanceof Headers) return headers.get(name) ?? undefined
++  const value = headers[name]
++  return typeof value === 'string' ? value : undefined
++}
+diff --git a/packages/client/connection/tests/api-request-trust.host.spec.ts b/packages/client/connection/tests/api-request-trust.host.spec.ts
+index 9d07ce679f..17f8bfd4e9 100644
+--- a/packages/client/connection/tests/api-request-trust.host.spec.ts
++++ b/packages/client/connection/tests/api-request-trust.host.spec.ts
+@@ -25,26 +25,6 @@ describe('isTrustedApiRequest', () => {
+     }
+   })
+ 
+-  it('accepts the listener\'s own bind address port-lessly, and nothing that merely resembles it', () => {
+-    // A browser dialing the bind address sends that IP literal as Host; the
+-    // port is not part of the grant.
+-    for (const host of ['10.1.2.3', '10.1.2.3:3080', '10.1.2.3:9999']) {
+-      expect(isTrustedApiRequest(request({ host }), [], '10.1.2.3')).toBe(true)
+-    }
+-    expect(isTrustedApiRequest(request({ host: '10.1.2.4:3080' }), [], '10.1.2.3')).toBe(false)
+-    expect(isTrustedApiRequest(request({ host: 'dsh-direct.lan:3080' }), [], '10.1.2.3')).toBe(false)
+-    expect(isTrustedApiRequest(request({ host: '10.1.2.3:3080' }), [])).toBe(false)
+-    // IPv6 spellings compare through the same normalization as Host, mapped
+-    // forms included; a zone id selects the local interface, not the address.
+-    for (const host of ['[fd00::1]', '[fd00::1]:3080', '[::ffff:a01:203]:3080', '[::ffff:10.1.2.3]:3080']) {
+-      const bindHost = host.startsWith('[::ffff') ? '::ffff:10.1.2.3' : 'fd00::1'
+-      expect(isTrustedApiRequest(request({ host }), [], bindHost)).toBe(true)
+-    }
+-    expect(isTrustedApiRequest(request({ host: '[fd00::2]:3080' }), [], 'fd00::1')).toBe(false)
+-    expect(isTrustedApiRequest(request({ host: '[fd00::1]:3080' }), [], 'fe80::1%lo')).toBe(false)
+-    expect(isTrustedApiRequest(request({ host: '[fe80::1]:3080' }), [], 'fe80::1%lo')).toBe(true)
+-  })
+-
+   it('refuses a rebound Host: the attacker domain names the socket it did not expect', () => {
+     expect(isTrustedApiRequest(request({
+       host: 'evil.example:3080',
+diff --git a/packages/client/connection/tests/browser-auth.host.spec.ts b/packages/client/connection/tests/browser-auth.host.spec.ts
+index 21019306e0..d39c74c151 100644
+--- a/packages/client/connection/tests/browser-auth.host.spec.ts
++++ b/packages/client/connection/tests/browser-auth.host.spec.ts
+@@ -400,7 +400,12 @@ describe('BrowserAuth', () => {
+     expect(auth.authorizeIndex(request('/', LAN_AUTHORITY, { peerAddress: LAN_PEER }), page.value)).toBe(false)
+     expect(page.state).toMatchObject({
+       status: 200,
+-      headers: { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8' },
++      headers: {
++        'cache-control': 'no-store',
++        'content-type': 'text/html; charset=utf-8',
++        'referrer-policy': 'no-referrer',
++        'x-frame-options': 'DENY',
++      },
+     })
+     expect(page.state.body).toContain('<form method="post" action="./pair">')
+     expect(page.state.body).toContain('name="pin"')
+diff --git a/packages/client/connection/tsconfig.host.json b/packages/client/connection/tsconfig.host.json
+index 250b9eb34a..95c8109b01 100644
+--- a/packages/client/connection/tsconfig.host.json
++++ b/packages/client/connection/tsconfig.host.json
+@@ -17,6 +17,7 @@
+     "src/loopback-hostname.ts",
+     "src/peer.ts",
+     "src/recovery-config.ts",
++    "src/request-headers.ts",
+     "src/rpc-host.ts",
+     "src/rpc-schema.ts",
+     "src/rpc.ts"

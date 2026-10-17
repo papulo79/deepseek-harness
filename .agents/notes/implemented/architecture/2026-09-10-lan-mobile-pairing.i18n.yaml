@@ -1,6 +1,22 @@
-# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
-# side as of the last confirmed-consistent state. Both languages carry equal authority;
-# after editing either side, bring the other along and re-record with:
+# Bilingual-pair consistency record for 2026-09-10-lan-mobile-pairing.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
-2026-09-10-lan-mobile-pairing.md: 0ea4fca8737583d3d4ea4ab610034e92b7fa32c2
-2026-09-10-lan-mobile-pairing.zh.md: b2b8024e113626eff934c8f7e834d3e130fe397a
+/agent-note-lan-mobile-pairing-for-the-web-gui:
+  en: 83ac2426fa8201c4
+  zh: d9ad25c70f63a780
+/agent-note-lan-mobile-pairing-for-the-web-gui/problem:
+  en: 5b6cee34a52fcbaf
+  zh: d8b17e49bf1158ff
+/agent-note-lan-mobile-pairing-for-the-web-gui/decision:
+  en: 886e85dfb9ea09cc
+  zh: a024643e96a346d4
+/agent-note-lan-mobile-pairing-for-the-web-gui/verification:
+  en: 58b46c35bfcdba9c
+  zh: cc0b7f38a1433b32
+/agent-note-lan-mobile-pairing-for-the-web-gui/alternatives-considered:
+  en: 3c0fb3d0b59265fd
+  zh: 4c023f1da292590e
+/agent-note-lan-mobile-pairing-for-the-web-gui/consequences:
+  en: 6678ade2b2057f60
+  zh: 51075e38e62e0e5d
