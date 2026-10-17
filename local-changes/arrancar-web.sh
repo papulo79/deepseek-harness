@@ -34,7 +34,7 @@ UPSTREAM="${UPSTREAM:-upstream}"
 UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-master}"
 PNPM="${PNPM:-pnpm}"
 
-HOST="0.0.0.0"
+HOST="${DSH_HOST:-192.168.1.145}"
 PUERTO="3081"
 HACER_BUILD=1
 SOLO_BUILD=0
@@ -56,7 +56,7 @@ Arranca DeepSeek Harness en modo red local (móvil) desde esta copia del repo.
 
 Opciones:
   -p, --puerto N     puerto de escucha (por defecto 3081)
-      --host H       interfaz de escucha (por defecto 0.0.0.0)
+      --host H       interfaz de escucha (por defecto $DSH_HOST o 192.168.1.145)
       --repo RUTA    raíz del repositorio (por defecto $DSH_REPO, la raíz donde
                      vive este script, o la ruta conocida)
       --abrir        abre también el navegador del ordenador (omite --no-open)
@@ -306,13 +306,14 @@ if [ "$SOLO_BUILD" = 1 ]; then
   exit 0
 fi
 
-args=(web --host "$HOST" --port "$PUERTO")
+PAIRING_AUTHORITY="${DSH_PAIRING_HOST:-$HOST:$PUERTO}"
+args=(web --host "$HOST" --port "$PUERTO" --trusted-host "$PAIRING_AUTHORITY" --pairing-host "$PAIRING_AUTHORITY")
 if [ "$ABRIR" = 0 ]; then
   args+=(--no-open)
 fi
 
 log "arrancando «$PNPM dsh ${args[*]}» en $REPO"
 log "escritorio: abre la URL loopback con token que imprime el arranque"
-log "móvil: abre la URL LAN e introduce el PIN: (LAN: http://<IP>:<PUERTO>; pairing PIN: <6 dígitos>)"
+log "móvil: abre la URL de emparejamiento e introduce el PIN que imprime dsh web"
 cd "$REPO"
 exec "$PNPM" dsh "${args[@]}"
