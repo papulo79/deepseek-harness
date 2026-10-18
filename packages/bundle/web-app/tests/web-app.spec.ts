@@ -70,7 +70,7 @@ function fakeHttpServer(host = '127.0.0.1'): { server: WebServer } {
 }
 
 /** Deterministic Host Connection face for URL publication and frontend injection. */
-function provideConnection(ctx: Context, pairing: { pin: string } | null = { pin: '123456' }): void {
+function provideConnection(ctx: Context, pairing: { pin: string } | null = null): void {
   ctx.provide('connection', {
     // Adds the process token to the given canonical root, preserving any
     // public mount prefix the caller passed.
