@@ -1,13 +1,14 @@
 /** Preset selection settings: the roster, its default, mode help, a read-only view of each composition, and the Creator-mode entry. */
 import type { ReactNode } from 'react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import {
-  Button, IconBrowseOutlineRegular, IconPlusOutlineRegular, Modal, Switch, Tag, Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+  Button, IconBrowseOutlineRegular, IconPlusOutlineRegular, Modal, Tag, Tooltip,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { AgentPresetSectionState } from './section-store.ts'
 import { isBuiltInPreset, presetDisplayText } from './locales.ts'
+import { requiresCodingTools } from './settings-store.ts'
 import { PresetGuideDialog, presetGuide, trapPresetReaderTab, type PresetGuidePage } from './PresetGuideDialog.tsx'
 import css from './AgentPresetSection.module.css'
 
@@ -15,7 +16,7 @@ import css from './AgentPresetSection.module.css'
 export interface AgentPresetSectionInjected {
   hooks: {
     agentPresetSection: SnapshotStore<AgentPresetSectionState>
-    /** Shared preference controlling the picker-policy row. */
+    /** Shared Coding Tools preference; off hides the built-in PTC and Minimal cards. */
     developerTools: ObservableSnapshot<boolean>
   }
   /** Stage the `cordis` preset and start a Creator-mode task; absent without a conversation flow. */
@@ -26,7 +27,6 @@ export interface AgentPresetSectionInjected {
   /** Close the read-only viewer. */
   closeView: () => void
   makeDefault: (id: string) => Promise<void>
-  setPickerVisible: (visible: boolean) => Promise<void>
 }
 /** Props assembled by the settings renderer. */
 export type AgentPresetSectionProps = PropsRuntime<'settings.section'> & PropsLocale<'settings.agentPreset'> & InjectFace<AgentPresetSectionInjected>
@@ -57,12 +57,31 @@ function CardDescription({ text }: { text: string }): ReactNode {
   )
 }
 
+/** The mode-help buttons of one card, each opening the guide on its own page. */
+function PresetHelpButtons({ help, name, t, showGuide }: {
+  readonly help: NonNullable<ReturnType<typeof presetGuide>>
+  readonly name: string
+  readonly t: AgentPresetSectionProps['t']
+  readonly showGuide: (content: NonNullable<ReturnType<typeof presetGuide>>, page: PresetGuidePage) => void
+}) {
+  const explain = useCallback((): void => { showGuide(help, 'explanation') }, [help, showGuide])
+  const howTo = useCallback((): void => { showGuide(help, 'usage') }, [help, showGuide])
+  return (
+    <div className={css.cardHelp}>
+      <Button variant="ghost" className={css.helpButton} aria-label={`${t('modeExplanation')}: ${name}`}
+        onClick={explain}>{t('modeExplanation')}</Button>
+      <Button variant="ghost" className={css.helpButton} aria-label={`${t('howToUse')}: ${name}`}
+        onClick={howTo}>{t('howToUse')}</Button>
+    </div>
+  )
+}
+
 /** Render the roster with its default, mode help, composition viewer, and the guidance to Creator mode.
  * @param props Settings actions, snapshot hooks and localized text.
  * @returns The preset settings section.
  */
 export function AgentPresetSection({
-  useAgentPresetSection, load, view, closeView, makeDefault, setPickerVisible, startCreatorDraft,
+  useAgentPresetSection, load, view, closeView, makeDefault, startCreatorDraft,
   close: closeSettings, useDeveloperTools, t,
 }: AgentPresetSectionProps) {
   const state = useAgentPresetSection(value => value)
@@ -76,7 +95,18 @@ export function AgentPresetSection({
   useEffect(() => { void load() }, [load])
   useLayoutEffect(() => { closeViewOnUnmount.current = closeView }, [closeView])
   useEffect(() => () => { closeViewOnUnmount.current() }, [])
-  const closeViewer = () => { closeView(); viewTrigger.current?.focus() }
+  const closeViewer = useCallback((): void => { closeView(); viewTrigger.current?.focus() }, [closeView])
+  const closeGuide = useCallback((): void => { setGuide(null) }, [])
+  const showGuide = useCallback((content: NonNullable<ReturnType<typeof presetGuide>>, page: PresetGuidePage): void => {
+    setGuide({ content, page })
+  }, [])
+  const viewKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeViewer()
+    } else trapPresetReaderTab(event)
+  }, [closeViewer])
   const viewed = state.view
   const viewedRow = viewed === null ? undefined : state.rows.find(row => row.id === viewed.id)
   const viewedTitle = viewed === null ? '' : viewedRow === undefined ? viewed.title : presetDisplayText(viewedRow, t).name
@@ -91,8 +121,7 @@ export function AgentPresetSection({
       <button
         type="button"
         className={css.creatorButton}
-        disabled={!state.showPicker || state.policySaving}
-        title={state.showPicker ? undefined : t('enablePickerToCreate')}
+        disabled={state.saving}
         onClick={() => { creator(); closeSettings() }}
       >
         <IconPlusOutlineRegular size={14} />
@@ -100,24 +129,14 @@ export function AgentPresetSection({
       </button>
     )
   return <section className={css.section}>
-    <h2 className={css.title}>{t('nav')}</h2>
-    <p className={css.intro}>{t('sectionIntro')}</p>
-    {developerTools && (
-      <div className={css.pickerPreference}>
-        <div className={css.pickerPreferenceCopy}>
-          <span className={css.pickerPreferenceTitleRow}>
-            <span className={css.pickerPreferenceTitle}>{t('showPicker')}</span>
-            <Tag>{t('showPickerBeta')}</Tag>
-          </span>
-          <p className={css.pickerPreferenceDescription}>{t('showPickerDescription')}</p>
-        </div>
-        <Switch checked={state.showPicker} disabled={state.status !== 'ready' || state.policySaving}
-          onChange={(value) => { void setPickerVisible(value) }} label={t('showPicker')} />
-      </div>
-    )}
+    <div className={css.sectionHeader}>
+      <h2 className={css.title}>{t('nav')}</h2>
+      <p className={css.intro}>{t('sectionIntro')}</p>
+    </div>
     {state.error === null ? null : <p className={css.error} role="alert">{state.error}</p>}
     {([true, false] as const).map((builtIn) => {
-      const rows = state.rows.filter(row => isBuiltInPreset(row) === builtIn)
+      const rows = state.rows.filter(row => isBuiltInPreset(row) === builtIn
+        && (developerTools || !requiresCodingTools(row)))
       const entry = builtIn ? null : creatorButton
       if (rows.length === 0 && entry === null) return null
       return <section key={String(builtIn)} className={css.group}>
@@ -127,15 +146,13 @@ export function AgentPresetSection({
             const display = presetDisplayText(row, t)
             const help = presetGuide(row.id, builtIn ? 'system' : 'user')
             const selectionAction = row.broken !== undefined ? t('brokenBadge')
-              : row.isDefault ? t(state.showPicker ? 'inUse' : 'selectionOffDefault')
-                : t(state.showPicker ? 'setDefault' : 'enablePickerToSetDefault')
+              : t(row.isDefault ? 'inUse' : 'setDefault')
             return <li key={row.id} data-agent-preset-id={row.id} className={[
               css.card, row.broken === undefined ? undefined : css.cardBroken,
               row.isDefault ? css.cardActive : undefined,
-              !state.showPicker && row.broken === undefined && !row.isDefault ? css.cardSelectionDisabled : undefined,
             ].filter(Boolean).join(' ')}>
               <button type="button" className={css.cardMain} aria-pressed={row.isDefault}
-                disabled={row.isDefault || (row.broken === undefined && (!state.showPicker || state.policySaving))}
+                disabled={row.isDefault || (row.broken === undefined && state.saving)}
                 aria-disabled={row.broken !== undefined} aria-label={`${selectionAction}: ${display.name}`} title={selectionAction}
                 onClick={() => { if (row.broken === undefined) void makeDefault(row.id) }}>
                 <span className={css.cardHead}>
@@ -145,7 +162,7 @@ export function AgentPresetSection({
                       {t('brokenBadge')}<span className={css.brokenTip} aria-hidden="true">{row.broken}</span>
                     </span>}
                     <Tag tone={row.isDefault ? 'solid' : 'outline'}>
-                      {row.isDefault ? t(state.showPicker ? 'inUse' : 'selectionOffDefault') : t(builtIn ? 'builtInGroup' : 'customGroup')}
+                      {row.isDefault ? t('inUse') : t(builtIn ? 'builtInGroup' : 'customGroup')}
                     </Tag>
                   </span>
                   <code className={css.cardId} title={row.id}>{row.id}</code>
@@ -154,12 +171,9 @@ export function AgentPresetSection({
                 {row.broken === undefined ? null : <span className={css.cardBrokenReason} role="alert">{row.broken}</span>}
               </button>
               <div className={css.cardFoot}>
-                {help === undefined ? null : <div className={css.cardHelp}>
-                  <Button variant="ghost" className={css.helpButton} aria-label={`${t('modeExplanation')}: ${display.name}`}
-                    onClick={() => { setGuide({ content: help, page: 'explanation' }) }}>{t('modeExplanation')}</Button>
-                  <Button variant="ghost" className={css.helpButton} aria-label={`${t('howToUse')}: ${display.name}`}
-                    onClick={() => { setGuide({ content: help, page: 'usage' }) }}>{t('howToUse')}</Button>
-                </div>}
+                {help === undefined ? null : (
+                  <PresetHelpButtons help={help} name={display.name} t={t} showGuide={showGuide} />
+                )}
                 {/* Reading the declaration is the one thing this page offers
                   beyond choosing: a broken preset's YAML is also where its
                   diagnostic points, so the viewer stays available for it. */}
@@ -174,15 +188,9 @@ export function AgentPresetSection({
         {entry}
       </section>
     })}
-    {guide === null ? null : <PresetGuideDialog guide={guide.content} initialPage={guide.page} t={t} onClose={() => { setGuide(null) }} />}
+    {guide === null ? null : <PresetGuideDialog guide={guide.content} initialPage={guide.page} t={t} onClose={closeGuide} />}
     <Modal open={viewed !== null} onClose={closeViewer} closeLabel={t('close')}
-      onKeyDownCapture={(event) => {
-        if (event.key === 'Escape') {
-          event.preventDefault()
-          event.stopPropagation()
-          closeViewer()
-        } else trapPresetReaderTab(event)
-      }}
+      onKeyDownCapture={viewKeyDown}
       title={viewed === null ? '' : `${t('view')} · ${viewedTitle}`} className={css.dialog as string}
       footer={<Button variant="outline" autoFocus onClick={closeViewer}>{t('close')}</Button>}>
       {viewed === null ? null : <pre className={css.viewerCode}>{viewed.content}</pre>}

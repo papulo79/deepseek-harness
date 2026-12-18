@@ -1,20 +1,12 @@
 /**
- * SessionTelemetryBackend Service Definition for the DeepSeek Harness.
- *
- * This package owns the CAPTURE side of session-event reporting — the complete
- * one-record-per-event ledger mirror, what records carry, when
- * they are captured (adoption, the per-append firehose, lifecycle
- * forwarding), live versus on-demand canonical-log capture, and the HMR
- * cursor. Everything downstream of
- * {@link SessionTelemetryBackend.emit} — batching, retry, queueing, and loss policy — is the
- * reporting SDK's territory and is deliberately not modelled here. The
- * design and its trade-offs are pinned in
- * .agents/notes/implemented/feature/2026-07-23-session-telemetry-otel-revival.md.
- *
+ * Captures Session events and tracks progress across reloads. The backend owns batching, retries and data
+ * loss after SessionTelemetryBackend.emit.
+ * @see [Understand the implementation](../README.md#understand-the-implementation)
  * @module @deepseek-ai/dsh-session-telemetry
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -62,6 +54,8 @@ export type SessionTelemetrySeverity = 'info' | 'warn' | 'error'
  * identity so they can never be mistaken for ledger rows.
  */
 export interface SessionTelemetryRecord {
+  /** Canonical envelope without data; body carries the separately redacted payload. Absent for operational records. */
+  sourceEvent?: { sessionId: SessionId; envelope: Omit<SessionEvent, 'data'> }
   /** Ledger (session-log mirror) or ops (operational signal) channel; backends keep the two under separate instrumentation scopes. */
   channel: 'ledger' | 'ops'
   /** Unix epoch milliseconds — the source event's append time for ledger records, the emission time for ops records. */

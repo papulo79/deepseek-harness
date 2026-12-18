@@ -9,7 +9,8 @@
 # - Evita arrancar un segundo `dsh web` sobre el mismo $DSH_HOME (bloqueo de sesión).
 # - Deduce la raíz del repositorio de su propia ubicación; --repo y DSH_REPO la
 #   sobrescriben para apuntar a otro checkout.
-# - Lanza `dsh web --host 0.0.0.0 --port <puerto>`, que imprime la URL LAN y el PIN.
+# - Lanza `dsh web --host <host> --port <puerto>` con la autoridad de
+#   emparejamiento en `--trusted-host` y `--pairing-host`, e imprime el PIN.
 #
 # Origen: copia versionada en el repo del lanzador que vivía suelto en
 # ~/Desarrollo/deepseek-harness-web/arrancar-web.sh. Cópialo sobre aquel para
@@ -34,7 +35,7 @@ UPSTREAM="${UPSTREAM:-upstream}"
 UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-master}"
 PNPM="${PNPM:-pnpm}"
 
-HOST="0.0.0.0"
+HOST="${DSH_HOST:-192.168.1.145}"
 PUERTO="3081"
 HACER_BUILD=1
 SOLO_BUILD=0
@@ -56,7 +57,7 @@ Arranca DeepSeek Harness en modo red local (móvil) desde esta copia del repo.
 
 Opciones:
   -p, --puerto N     puerto de escucha (por defecto 3081)
-      --host H       interfaz de escucha (por defecto 0.0.0.0)
+      --host H       interfaz de escucha (por defecto $DSH_HOST o 192.168.1.145)
       --repo RUTA    raíz del repositorio (por defecto $DSH_REPO, la raíz donde
                      vive este script, o la ruta conocida)
       --abrir        abre también el navegador del ordenador (omite --no-open)
@@ -69,9 +70,11 @@ Opciones:
                      provocar SessionAlreadyOwnedError en las sesiones activas)
   -h, --ayuda        muestra esta ayuda
 
-Variables: DSH_REPO (raíz del repositorio), DSH_PARCHE (parche a reaplicar),
-BRANCH (rama de trabajo, por defecto local/custom), UPSTREAM (remoto del proyecto
-original, por defecto upstream), PNPM (ejecutable de pnpm).
+Variables: DSH_REPO (raíz del repositorio), DSH_HOST (interfaz de escucha),
+DSH_PAIRING_HOST (autoridad que recibe el PIN; por defecto <host>:<puerto>),
+DSH_PARCHE (parche a reaplicar), BRANCH (rama de trabajo, por defecto
+local/custom), UPSTREAM (remoto del proyecto original, por defecto upstream),
+PNPM (ejecutable de pnpm).
 AYUDA
 }
 
@@ -104,7 +107,7 @@ fi
 SELLO="${DSH_SELLO:-$REPO/.artifacts/arrancar-web.stamp}"
 
 STARTUP="$REPO/packages/bundle/web-app/src/startup.ts"
-AUTH="$REPO/packages/client/connection/src/browser-auth.ts"
+AUTH="$REPO/packages/host/authentication-token/src/browser-auth.ts"
 
 # La serie versionada del propio repo manda sobre la copia suelta de esta
 # carpeta: una sola fuente de verdad para el cambio, y se aplica entera.
@@ -119,10 +122,10 @@ elif [ -f "$DIR_SCRIPT/lan-movil.patch" ]; then
   PARCHES=("$DIR_SCRIPT/lan-movil.patch")
 fi
 
-# El cambio está presente cuando el CLI deja de rechazar 0.0.0.0 y Connection
-# expone el emparejamiento.
+# El cambio está presente cuando el CLI anuncia --pairing-host y el proveedor de
+# token expone el emparejamiento.
 cambio_presente() {
-  if grep -q 'intentionally not supported yet' "$STARTUP" 2>/dev/null; then
+  if ! grep -q -- '--pairing-host' "$STARTUP" 2>/dev/null; then
     return 1
   fi
   grep -q 'authorizePairing' "$AUTH" 2>/dev/null
@@ -306,13 +309,14 @@ if [ "$SOLO_BUILD" = 1 ]; then
   exit 0
 fi
 
-args=(web --host "$HOST" --port "$PUERTO")
+PAIRING_AUTHORITY="${DSH_PAIRING_HOST:-$HOST:$PUERTO}"
+args=(web --host "$HOST" --port "$PUERTO" --trusted-host "$PAIRING_AUTHORITY" --pairing-host "$PAIRING_AUTHORITY")
 if [ "$ABRIR" = 0 ]; then
   args+=(--no-open)
 fi
 
 log "arrancando «$PNPM dsh ${args[*]}» en $REPO"
 log "escritorio: abre la URL loopback con token que imprime el arranque"
-log "móvil: abre la URL LAN e introduce el PIN: (LAN: http://<IP>:<PUERTO>; pairing PIN: <6 dígitos>)"
+log "móvil: abre la URL de emparejamiento e introduce el PIN que imprime dsh web"
 cd "$REPO"
 exec "$PNPM" dsh "${args[@]}"

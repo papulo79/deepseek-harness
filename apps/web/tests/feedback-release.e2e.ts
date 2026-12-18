@@ -27,7 +27,9 @@ const MODE = webSnapshotMode()
 
 interface OtlpCapture {
   resourceLogs: { scopeLogs: { logRecords: {
+    eventName: string
     attributes: { key: string; value: { stringValue?: string; intValue?: number | string } }[]
+    body: { stringValue: string }
   }[] }[] }[]
 }
 
@@ -51,10 +53,13 @@ describe.each(MODE === 'record' ? ['deepseek-official'] : ['deepseek-official', 
     return uploads.flatMap((upload) => {
       const capture = JSON.parse(upload) as OtlpCapture
       return capture.resourceLogs.flatMap(resource => resource.scopeLogs.flatMap(scope =>
-        scope.logRecords.map((record) => {
+        scope.logRecords.flatMap((record) => {
           const attribute = (key: string) => record.attributes.find(value => value.key === key)?.value
-          return [attribute('session.id')?.stringValue, Number(attribute('event.seq')?.intValue),
-            attribute('event.type')?.stringValue] as [string | undefined, number, string | undefined]
+          expect(record.eventName).toBe('session-log')
+          const identity = attribute('session.id')?.stringValue
+          expect(typeof identity).toBe('string')
+          return (JSON.parse(record.body.stringValue) as { events: SessionEvent[] }).events
+            .map(event => [identity, event.seq, event.type] as [string | undefined, number, string | undefined])
         })))
     })
   }
@@ -71,6 +76,10 @@ describe.each(MODE === 'record' ? ['deepseek-official'] : ['deepseek-official', 
     const expected = authorized.map(event => [sessionId, event.seq, event.type])
     // No teardown, flush hook, or subsequent interaction may cause this delivery.
     await expect.poll(captured, { timeout: 10_000 }).toEqual(expected)
+    const uploadedEvents = uploads.flatMap(upload => (JSON.parse(upload) as OtlpCapture).resourceLogs
+      .flatMap(resource => resource.scopeLogs.flatMap(scope => scope.logRecords))
+      .flatMap(record => (JSON.parse(record.body.stringValue) as { events: SessionEvent[] }).events))
+    expect(uploadedEvents).toEqual(authorized)
     suffixes.push(authorized.slice(releasedCount).map(event => event.type))
     releasedCount = authorized.length
     expect(scaffold.ctx.agents.get(sessionId)).toBe(agent)
@@ -268,7 +277,9 @@ describe.each(MODE === 'record' ? ['deepseek-official'] : ['deepseek-official', 
       }
     })
     await compareOrRefreshGolden(RELEASE_EXPECTED, JSON.stringify({
-      mode: 'FEEDBACK_ONLY', feedback,
+      mode: 'FEEDBACK_ONLY',
+      eventName: (JSON.parse(uploads[0]!) as OtlpCapture).resourceLogs[0]!.scopeLogs[0]!.logRecords[0]!.eventName,
+      feedback,
       // The prefix is compared with each provider's actual canonical log above.
       laterSubmissionSuffixes: suffixes.slice(1),
     }, null, 2), MODE)

@@ -1,0 +1,1350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Pablo=20De=20Andr=C3=A9s?= <pdeandres35@gmail.com>
+Date: Fri, 18 Dec 2026 06:59:00 +0100
+Subject: [PATCH] feat(web): pair LAN mobile browsers on the token provider
+
+Port the fork's six-digit LAN pairing to the 0.3.0 authentication architecture. `--pairing-host` authorities flow from webStartup into the Token plugin, which serves the form for unauthenticated root requests, exchanges the PIN through the browser login ledger, limits guesses per peer and per process, and prints the PIN as an entry note. Update the fork guide, launcher detection, agent note, and tests for the new layout.
+---
+ .../2026-09-10-lan-mobile-pairing.i18n.yaml   |  22 ++
+ .../2026-09-10-lan-mobile-pairing.md          |  39 +++
+ .../2026-09-10-lan-mobile-pairing.zh.md       |  39 +++
+ packages/bundle/web-app/cordis.patch.yml      |   5 +
+ packages/bundle/web-app/src/index.ts          |   4 +-
+ packages/bundle/web-app/src/startup.ts        |  14 +-
+ .../bundle/web-app/tests/startup.host.spec.ts |   4 +-
+ packages/bundle/web-app/tests/startup.spec.ts |  17 +-
+ .../authentication-token/src/browser-auth.ts  | 270 +++++++++++++++++-
+ .../host/authentication-token/src/index.ts    | 184 +++++++++++-
+ .../host/authentication-token/src/types.ts    |   2 +
+ .../tests/browser-auth.host.spec.ts           |  84 +++++-
+ .../tests/plugin.host.spec.ts                 |  71 ++++-
+ .../tests/frontend-static.spec.ts             |  92 +++++-
+ packages/host/webserver/src/index.ts          |   2 +
+ 15 files changed, 829 insertions(+), 20 deletions(-)
+ create mode 100644 .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+ create mode 100644 .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+ create mode 100644 .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+new file mode 100644
+index 0000000000..6871a9d09d
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.i18n.yaml
+@@ -0,0 +1,22 @@
++# Bilingual-pair consistency record for 2026-09-10-lan-mobile-pairing.md (docs/i18n/README.md): per heading
++# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
++# After editing either side, bring the other along and re-record with:
++#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
++/agent-note-lan-mobile-pairing-for-the-web-gui:
++  en: 83ac2426fa8201c4
++  zh: d9ad25c70f63a780
++/agent-note-lan-mobile-pairing-for-the-web-gui/problem:
++  en: 18c3683c7ea7d478
++  zh: 4789d79d2696374b
++/agent-note-lan-mobile-pairing-for-the-web-gui/decision:
++  en: e1f5299268bb7eef
++  zh: 39137df2611075ac
++/agent-note-lan-mobile-pairing-for-the-web-gui/verification:
++  en: a591b29f09f540f5
++  zh: 4f6c8704e60daa27
++/agent-note-lan-mobile-pairing-for-the-web-gui/alternatives-considered:
++  en: 0852ba3caab14bda
++  zh: 68c78a66bdc32d1a
++/agent-note-lan-mobile-pairing-for-the-web-gui/consequences:
++  en: 27c5e3b0e6d89ea5
++  zh: a4623ee3c5a924d2
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+new file mode 100644
+index 0000000000..fd3309eab8
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+@@ -0,0 +1,39 @@
++# Agent Note: LAN mobile pairing for the Web GUI
++
++Status: implemented
++
++English | [中文](2026-09-10-lan-mobile-pairing.zh.md)
++
++## Problem
++
++The Web GUI is normally opened from a loopback launch URL carrying a process launch token. A phone on the same network should reach the same Host without copying that bearer credential into its address bar, history, or bookmarks. The listener still binds one concrete address and a public deployment may reach it through a proxy that preserves a named authority, so pairing cannot assume a wildcard bind or a discovered LAN address.
++
++## Decision
++
++`dsh web` accepts repeatable `--pairing-host` authorities, each of which must also appear in `--trusted-host`; the CLI rejects an unpaired value before any consumer activates. The Web bundle passes `ctx.webStartup.pairingHosts` as the Token plugin's `pairing.authorities`.
++
++`host-authentication-token` owns LAN pairing because it owns the signed browser cookie and the logout ledger. With non-empty pairing authorities it mints one six-digit PIN per process, keyed by the root application context so a Token hot reload keeps a PIN the operator has already read. The plugin extends the `webserver/request` middleware: an unauthenticated `GET /` on a pairing authority whose Connection admission returns 401 receives a minimal HTML form containing no PIN; every other request continues to its route owner. Connection's Host/Origin fence runs through `ctx.connection.admit` before the page is written and through the anonymous exact `/pair` route before the exchange. The route accepts only `POST`, `application/x-www-form-urlencoded`, at most 1024 bytes, and exactly one `pin` field. A matching PIN issues the same signed, authority-bound browser cookie as the launch-token exchange through the login ledger and redirects to `./`. Five failed submissions from one peer address (`maxFailedAttempts`) lock that address out for five minutes (`lockoutMilliseconds`), receiving 429 without a PIN check; `maxTotalFailedAttempts` (default 50) failures across all peers stop pairing until the process restarts.
++
++The Token plugin adds `pairing PIN: <pin>` as the note on its `webserver/entry-url` entry, and WebApp prints the entry as `dsh web: <url> (pairing PIN: <pin>)`. The PIN is not put in any URL or browser page.
++
++## Verification
++
++[`browser-auth.host.spec.ts`](../../../../packages/host/authentication-token/tests/browser-auth.host.spec.ts) pins the form, PIN exchange, per-peer lockout, the process budget, and rejection without an authority or peer address. [`plugin.host.spec.ts`](../../../../packages/host/authentication-token/tests/plugin.host.spec.ts) pins the request middleware, the anonymous `/pair` route, and the entry note. [`frontend-static.spec.ts`](../../../../packages/host/frontend-static/tests/frontend-static.spec.ts) boots the real Loader composition, serves the pairing form over HTTP, exchanges its PIN, and serves the shell with the issued cookie. [`startup.spec.ts`](../../../../packages/bundle/web-app/tests/startup.spec.ts) pins `--pairing-host` validation, and [`startup.host.spec.ts`](../../../../packages/bundle/web-app/tests/startup.host.spec.ts) pins the printed note.
++
++## Alternatives considered
++
++**Put the launch token in the mobile URL.** Rejected: the URL would place a process bearer credential in the phone's address bar, history, and bookmarks, so a screenshot or shared link would leak it.
++
++**Accept a PIN on the existing token query.** Rejected: the exchange owns `GET /`, and a visible query value would be logged and bookmarked the same way. A POST form keeps the PIN out of URLs and browser history.
++
++**Let any `trustedHosts` authority pair automatically.** Rejected: `--trusted-host` exists to serve a named deployment authority, and an operator may add one without intending it as a pairing endpoint. Pairing requires the explicit `--pairing-host` opt-in.
++
++**Discover LAN interfaces on a wildcard bind.** Rejected: the listener still rejects wildcard addresses, and a public deployment may be reached through a named proxy authority rather than a LAN literal.
++
++**Authenticate the phone by IP address.** Rejected: a DHCP lease is not an identity, and the peer address serves only as the throttle key.
++
++## Consequences
++
++Pairing adds no new authority: a valid PIN yields the same cookie the launch-token exchange already issues, and an invalid one yields 401 or 429. The PIN is memory-only and expires with the process, so a restart changes it.
++
++The listener still adds no TLS. On an untrusted network the PIN and the session cookie travel in cleartext, so operators must restrict the port to a trusted network whether it is exposed directly or through a proxy. Peer state is a map keyed by source address and bounded by the process failure budget: every tracked peer spent at least one of those submissions. `--trusted-host` still grants no identity, and the LAN PIN flow does not change the [Host/Origin fence](2026-07-28-api-browser-trust-boundary.md) or the [browser token exchange](2026-08-24-browser-token-authentication.md).
+diff --git a/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+new file mode 100644
+index 0000000000..07f3b35e6c
+--- /dev/null
++++ b/.agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.zh.md
+@@ -0,0 +1,39 @@
++# Agent Note: Web GUI 的 LAN 移动端配对
++
++Status: implemented
++
++[English](2026-09-10-lan-mobile-pairing.md) | 中文
++
++## 问题
++
++Web GUI 通常通过带进程启动令牌的 loopback 启动 URL 打开。同一网络中的手机应当在不把该 bearer 凭据复制到地址栏、历史记录或书签的前提下访问同一个 Host。监听器仍然只绑定一个具体地址，公开部署可能经由保留具名 authority 的代理访问，因此配对不能假定通配绑定或自动探测到的 LAN 地址。
++
++## 决策
++
++`dsh web` 接受可重复的 `--pairing-host` authority，每个都必须同时出现在 `--trusted-host` 中；CLI 会在任何消费者激活前拒绝没有配对的取值。Web 组合把 `ctx.webStartup.pairingHosts` 作为 Token 插件的 `pairing.authorities` 传入。
++
++`host-authentication-token` 负责 LAN 配对，因为它持有签名的浏览器 cookie 与注销账本。当配对 authority 非空时，它每个进程生成一个六位 PIN，以根应用上下文为键，因此 Token 热重载会保留操作者已经读到的 PIN。插件扩展 `webserver/request` 中间件：在配对 authority 上，Connection 准入返回 401 的未认证 `GET /` 会收到不含 PIN 的极简 HTML 表单；其他请求继续交给各自的路由拥有者。Connection 的 Host/Origin 栅栏在写页面之前通过 `ctx.connection.admit` 执行，在交换之前通过匿名的精确 `/pair` 路由执行。该路由只接受 `POST`、`application/x-www-form-urlencoded`、最多 1024 字节且恰好一个 `pin` 字段。PIN 匹配后通过登录账本签发与启动令牌交换相同的、签名且绑定 authority 的浏览器 cookie，并重定向到 `./`。同一对端地址失败五次（`maxFailedAttempts`）后，该地址被锁定五分钟（`lockoutMilliseconds`），期间收到 429 且不校验 PIN；所有对端合计失败达到 `maxTotalFailedAttempts`（默认 50）后，配对停止直到进程重启。
++
++Token 插件在自己的 `webserver/entry-url` 入口上添加 `pairing PIN: <pin>` 备注，WebApp 按 `dsh web: <url> (pairing PIN: <pin>)` 打印该入口。PIN 不会进入任何 URL 或浏览器页面。
++
++## 验证
++
++[`browser-auth.host.spec.ts`](../../../../packages/host/authentication-token/tests/browser-auth.host.spec.ts) 固定表单、PIN 交换、按对端锁定、进程预算，以及缺少 authority 或对端地址时的拒绝行为。[`plugin.host.spec.ts`](../../../../packages/host/authentication-token/tests/plugin.host.spec.ts) 固定请求中间件、匿名 `/pair` 路由与入口备注。[`frontend-static.spec.ts`](../../../../packages/host/frontend-static/tests/frontend-static.spec.ts) 通过真实 Loader 组合启动，经 HTTP 提供配对表单、交换 PIN，并用签发的 cookie 提供 shell。[`startup.spec.ts`](../../../../packages/bundle/web-app/tests/startup.spec.ts) 固定 `--pairing-host` 校验，[`startup.host.spec.ts`](../../../../packages/bundle/web-app/tests/startup.host.spec.ts) 固定打印出来的备注。
++
++## 曾考虑的替代方案
++
++**把启动令牌放进移动 URL。** 不予采纳：该 URL 会把进程 bearer 凭据留在手机的地址栏、历史记录与书签中，截图或分享链接都会泄露它。
++
++**在现有 token 查询参数上接受 PIN。** 不予采纳：交换流程占用 `GET /`，而且可见的查询值同样会被日志与书签记录。POST 表单让 PIN 不进入 URL 与浏览器历史。
++
++**允许任何 `trustedHosts` authority 自动配对。** 不予采纳：`--trusted-host` 用于让部署服务某个具名 authority，操作者可能添加它而并不打算将其作为配对端点。配对要求显式的 `--pairing-host` 主动选择。
++
++**在通配绑定上自动探测 LAN 接口。** 不予采纳：监听器仍然拒绝通配地址，而且公开部署可能经由具名代理 authority 而不是 LAN 字面量访问。
++
++**用 IP 地址认证手机。** 不予采纳：DHCP 租约不是身份，对端地址只作为限流键。
++
++## 后果
++
++配对不新增任何权限：有效 PIN 得到的 cookie 与启动令牌交换已签发的完全相同，无效 PIN 得到 401 或 429。PIN 只存在于内存并随进程结束而失效，因此重启会改变它。
++
++监听器仍不提供 TLS。在不可信网络中，无论直接暴露还是经由代理，PIN 与会话 cookie 都以明文传输，因此操作者必须把端口限制在可信网络内。对端状态是以源地址为键的映射，其规模受进程失败预算约束：每个被记录的对端都至少消耗了其中一次提交。`--trusted-host` 绝不授予身份，LAN PIN 流程也不改变 [Host/Origin 栅栏](2026-07-28-api-browser-trust-boundary.zh.md)或[浏览器令牌交换](2026-08-24-browser-token-authentication.zh.md)。
+diff --git a/packages/bundle/web-app/cordis.patch.yml b/packages/bundle/web-app/cordis.patch.yml
+index 6dad874694..47ae375d04 100644
+--- a/packages/bundle/web-app/cordis.patch.yml
++++ b/packages/bundle/web-app/cordis.patch.yml
+@@ -273,6 +273,11 @@
+ 
+     - id: authentication-token
+       name: '@deepseek-ai/dsh-host-authentication-token'
++      inject: [webStartup]
++      config:
++        # Authorities that receive the LAN pairing form instead of a plain 401.
++        pairing:
++          authorities: !!js ctx.webStartup.pairingHosts
+ 
+     # Raw Blob and ReadableStream uploads run independently of Connection's
+     # RPC and generation service.
+diff --git a/packages/bundle/web-app/src/index.ts b/packages/bundle/web-app/src/index.ts
+index bd4ba119d6..e125c2eefc 100644
+--- a/packages/bundle/web-app/src/index.ts
++++ b/packages/bundle/web-app/src/index.ts
+@@ -231,7 +231,9 @@ export function apply(ctx: Context, config: Config): void {
+       ctx.emit(ctx.webServer, 'webserver/entry-url', appRootUrl(), entries)
+       ANNOUNCED_ROOTS.add(ctx[Context.root])
+       if (config.printUrl) {
+-        for (const entry of entries) console.log(`${entry.label}: ${entry.url}`)
++        for (const entry of entries) {
++          console.log(`${entry.label}: ${entry.url}${entry.note === undefined ? '' : ` (${entry.note})`}`)
++        }
+       }
+       const entry = entries.find(entry => entry.open)
+       if (handoffBrowser && entry !== undefined) {
+diff --git a/packages/bundle/web-app/src/startup.ts b/packages/bundle/web-app/src/startup.ts
+index 3152e085fb..6b96c8091d 100644
+--- a/packages/bundle/web-app/src/startup.ts
++++ b/packages/bundle/web-app/src/startup.ts
+@@ -1,7 +1,7 @@
+ /**
+  * The web app's command-line provider: it parses the `dsh --profile web` flag
+- * family (`--host`, `--port`, `--public-url`, `--trusted-host`, `--no-open`, TLS)
+- * and its `--help` text, then provides the immutable values as
++ * family (`--host`, `--port`, `--public-url`, `--trusted-host`, `--pairing-host`,
++ * `--no-open`, TLS) and its `--help` text, then provides the immutable values as
+  * {@link WEB_STARTUP_SERVICE}. Ordinary rows inject that service before
+  * reading it from lazy config.
+  * @module @deepseek-ai/dsh-web-app/startup
+@@ -37,6 +37,8 @@ export interface WebStartupValues {
+   publicUrl?: string
+   /** Explicit `--trusted-host` authorities, in argument order. */
+   trustedHosts: string[]
++  /** Explicit `--pairing-host` authorities, in argument order. */
++  pairingHosts: string[]
+   /** Server certificate chain and unencrypted private key supplied together. */
+   tls?: TlsConfig
+ }
+@@ -48,6 +50,7 @@ interface WebOptions {
+   port?: string
+   publicUrl?: string
+   trustedHost?: string[]
++  pairingHost?: string[]
+   tlsCert?: string
+   tlsKey?: string
+ }
+@@ -66,6 +69,7 @@ function webCommand(): Command {
+     .option('--port <port>', 'listen port; pass 0 to let the OS pick a free one')
+     .option('--public-url <url>', 'advertise this HTTP(S) root in the printed, opened, runtime-context, and DSH_WEB_URL forms; grants no trust')
+     .option('--trusted-host <authority...>', 'extra authority the /api browser-trust fence accepts (host or host:port; repeatable)')
++    .option('--pairing-host <authority...>', 'trusted authority allowed to show the LAN pairing PIN form (repeatable)')
+     .option('--tls-cert <file>', 'PEM server certificate chain; requires --tls-key')
+     .option('--tls-key <file>', 'unencrypted PEM private key; requires --tls-cert')
+     .addHelpText('after', `
+@@ -111,6 +115,11 @@ export function apply(ctx: Context): void {
+         program.error(`error: ${(error as Error).message}`)
+       }
+     }
++    for (const host of options.pairingHost ?? []) {
++      if (!(options.trustedHost ?? []).includes(host)) {
++        program.error(`error: --pairing-host ${JSON.stringify(host)} requires the same authority in --trusted-host`)
++      }
++    }
+     ctx.provide(WEB_STARTUP_SERVICE, {
+       openBrowser: options.open,
+       ...options.host !== undefined && { host: options.host },
+@@ -118,6 +127,7 @@ export function apply(ctx: Context): void {
+       ...options.publicUrl !== undefined && { publicUrl: options.publicUrl },
+       ...tls !== undefined && { tls },
+       trustedHosts: options.trustedHost ?? [],
++      pairingHosts: options.pairingHost ?? [],
+     } satisfies WebStartupValues)
+   })
+   parseCmdline(ctx, program)
+diff --git a/packages/bundle/web-app/tests/startup.host.spec.ts b/packages/bundle/web-app/tests/startup.host.spec.ts
+index 3e1c1ccba0..3bb6c4e50e 100644
+--- a/packages/bundle/web-app/tests/startup.host.spec.ts
++++ b/packages/bundle/web-app/tests/startup.host.spec.ts
+@@ -218,13 +218,13 @@ it('prints all contributed entries and opens only the first eligible entry', asy
+     entries.push({ label: 'dsh remote', url: 'https://remote.test/invite', open: false })
+   })
+   ctx.on('webserver/entry-url', (_base, entries) => {
+-    entries.push({ label: 'dsh web', url: 'https://web.test/?token=first', open: true })
++    entries.push({ label: 'dsh web', url: 'https://web.test/?token=first', open: true, note: 'pairing PIN: 123456' })
+     entries.push({ label: 'dsh other', url: 'https://other.test/', open: true })
+   })
+   publishStartup(ctx, { printUrl: true, openBrowser: true }, baseUrl)
+   expect(log.mock.calls.map(call => String(call[0]))).toEqual([
+     'dsh remote: https://remote.test/invite',
+-    'dsh web: https://web.test/?token=first',
++    'dsh web: https://web.test/?token=first (pairing PIN: 123456)',
+     'dsh other: https://other.test/',
+     'dsh web: opening the default browser; pass --no-open to disable',
+   ])
+diff --git a/packages/bundle/web-app/tests/startup.spec.ts b/packages/bundle/web-app/tests/startup.spec.ts
+index 9a7a01a5cb..7880c6ea49 100644
+--- a/packages/bundle/web-app/tests/startup.spec.ts
++++ b/packages/bundle/web-app/tests/startup.spec.ts
+@@ -65,6 +65,7 @@ export const apply = ctx => globalThis.__webStartupApply(ctx)
+     '    port: !!js ctx.webStartup.port ?? 3080',
+     '    publicUrl: !!js ctx.webStartup.publicUrl',
+     '    trustedHosts: !!js ctx.webStartup.trustedHosts',
++    '    pairingHosts: !!js ctx.webStartup.pairingHosts',
+     '    tls: !!js ctx.webStartup.tls',
+     '- id: provider',
+     `  name: ${pathToFileURL(join(dir, 'provider.mjs')).href}`,
+@@ -101,6 +102,7 @@ describe('web command-line provider', () => {
+       '--port', '8080',
+       '--trusted-host', 'lab.internal', 'lab-2.internal',
+       '--trusted-host', '10.0.0.9',
++      '--pairing-host', '10.0.0.9',
+       '--tls-cert', 'fullchain.pem',
+       '--tls-key', 'private-key.pem',
+     ])
+@@ -109,6 +111,7 @@ describe('web command-line provider', () => {
+       openBrowser: false,
+       port: 8080,
+       trustedHosts: ['lab.internal', 'lab-2.internal', '10.0.0.9'],
++      pairingHosts: ['10.0.0.9'],
+       tls: { certFile: 'fullchain.pem', keyFile: 'private-key.pem' },
+     })
+     expect(observed.readerConfig).toEqual(values)
+@@ -127,12 +130,13 @@ describe('web command-line provider', () => {
+ 
+   it('leaves deployment values to each consumer when flags omit them', async () => {
+     const { values, observed } = await bootProvider([])
+-    expect(values).toEqual({ openBrowser: true, trustedHosts: [] })
++    expect(values).toEqual({ openBrowser: true, trustedHosts: [], pairingHosts: [] })
+     expect(observed.readerConfig).toEqual({
+       host: '127.0.0.1',
+       openBrowser: true,
+       port: 3080,
+       trustedHosts: [],
++      pairingHosts: [],
+     })
+   })
+ 
+@@ -142,6 +146,7 @@ describe('web command-line provider', () => {
+     expect(observed.out).toContain('--no-open')
+     expect(observed.out).toContain('--public-url')
+     expect(observed.out).toContain('--trusted-host')
++    expect(observed.out).toContain('--pairing-host')
+     expect(values).toBeUndefined()
+     expect(observed.readerConfig).toBeUndefined()
+     expect(observed.exits).toEqual([0])
+@@ -164,6 +169,7 @@ describe('web command-line provider', () => {
+       openBrowser: true,
+       publicUrl: 'https://web.example/ui',
+       trustedHosts: ['lab.internal'],
++      pairingHosts: [],
+     })
+     expect(observed.readerConfig).toEqual({
+       host: '127.0.0.1',
+@@ -171,6 +177,7 @@ describe('web command-line provider', () => {
+       port: 3080,
+       publicUrl: 'https://web.example/ui',
+       trustedHosts: ['lab.internal'],
++      pairingHosts: [],
+     })
+     expect(observed.exits).toEqual([])
+   })
+@@ -192,4 +199,12 @@ describe('web command-line provider', () => {
+     expect(observed.readerConfig).toBeUndefined()
+     expect(observed.exits).toEqual([1])
+   })
++
++  it('rejects a pairing authority that is not explicitly trusted', async () => {
++    const { values, observed } = await bootProvider(['--pairing-host', '192.168.1.5'])
++    expect(observed.out).toContain('requires the same authority in --trusted-host')
++    expect(values).toBeUndefined()
++    expect(observed.readerConfig).toBeUndefined()
++    expect(observed.exits).toEqual([1])
++  })
+ })
+diff --git a/packages/host/authentication-token/src/browser-auth.ts b/packages/host/authentication-token/src/browser-auth.ts
+index 08babeabca..0772988ed9 100644
+--- a/packages/host/authentication-token/src/browser-auth.ts
++++ b/packages/host/authentication-token/src/browser-auth.ts
+@@ -1,6 +1,6 @@
+ /** Browser-session authentication for the Host Connection carrier. */
+ 
+-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
++import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+ import { BROWSER_DEVICE_HINTS, readBrowserDeviceDetails } from '@deepseek-ai/dsh-device-hub/identity'
+ import type { BrowserDeviceKind, DeviceId, DeviceLogin } from '@deepseek-ai/dsh-device-hub/types'
+ import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
+@@ -33,6 +33,34 @@ const BROWSER_NONCE_BYTES = 16
+ const STORED_SECRET_VERSION = 1
+ const BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/
+ const PROCESS_LAUNCH_TOKENS = new WeakMap<object, string>()
++const PROCESS_PAIRING_PINS = new WeakMap<object, string>()
++const PROCESS_PAIRING_BUDGETS = new WeakMap<object, { failures: number }>()
++const PAIRING_PIN_DIGITS = 6
++const PAIRING_PIN_LIMIT = 10 ** PAIRING_PIN_DIGITS
++
++/** Resolved LAN pairing policy; each field carries its effective value. */
++export interface BrowserPairingPolicy {
++  /** Authorities whose unauthenticated browsers receive the pairing page. */
++  readonly authorities: readonly string[]
++  /** Failed submissions from one peer address before that address is locked out. */
++  readonly maxFailedAttempts: number
++  /** Milliseconds one locked peer address stays rejected. */
++  readonly lockoutMilliseconds: number
++  /** Failed submissions from every peer together before pairing stops until the process exits. */
++  readonly maxTotalFailedAttempts: number
++}
++
++/** Process-local LAN pairing facts the Web runtime announces. */
++export interface BrowserPairing {
++  /** Six digits accepted by the pairing route until this process stops. */
++  readonly pin: string
++}
++
++interface PairingAttempts {
++  failures: number
++  /** Absolute lock expiry in milliseconds; zero while the peer is not locked. */
++  lockedUntil: number
++}
+ 
+ interface StoredSecretPayload {
+   readonly version: typeof STORED_SECRET_VERSION
+@@ -119,6 +147,32 @@ function processLaunchToken(owner: object): string {
+   return created
+ }
+ 
++/**
++ * The process's pairing PIN. Keyed by the root application context so a
++ * Token hot reload keeps the PIN the operator already read, while a new
++ * process mints a different one.
++ */
++function processPairingPin(owner: object): string {
++  const existing = PROCESS_PAIRING_PINS.get(owner)
++  if (existing !== undefined) return existing
++  const created = randomInt(0, PAIRING_PIN_LIMIT).toString().padStart(PAIRING_PIN_DIGITS, '0')
++  PROCESS_PAIRING_PINS.set(owner, created)
++  return created
++}
++
++/**
++ * The process's spent pairing guesses. Keyed like the PIN so a Token hot
++ * reload cannot hand an attacker a fresh budget for a PIN the operator already
++ * read; the count survives until the process exits.
++ */
++function processPairingBudget(owner: object): { failures: number } {
++  const existing = PROCESS_PAIRING_BUDGETS.get(owner)
++  if (existing !== undefined) return existing
++  const created = { failures: 0 }
++  PROCESS_PAIRING_BUDGETS.set(owner, created)
++  return created
++}
++
+ function header(
+   headers: ConnectionTrustRequest['headers'],
+   name: string,
+@@ -128,6 +182,82 @@ function header(
+   return typeof value === 'string' ? value : undefined
+ }
+ 
++/**
++ * Normalized URL of a bare authority under the listener scheme.
++ * @param authority - `host` or `host:port` text.
++ * @param protocol - listener protocol controlling default-port normalization.
++ * @returns parsed authority, or undefined when unparsable.
++ */
++function parseAuthority(authority: string, protocol: 'http:' | 'https:'): URL | undefined {
++  try {
++    return new URL(`${protocol}//${authority}`)
++  } catch {
++    return undefined
++  }
++}
++
++/**
++ * Canonical configured authority text, preserving an explicit default port.
++ * @param entry - configured authority text.
++ * @param entryUrl - parsed configured authority.
++ * @returns canonical text used for comparison.
++ */
++function canonicalAuthority(entry: string, entryUrl: URL): string {
++  const port = entryUrl.port !== ''
++    ? entryUrl.port
++    : new URL(`${entryUrl.protocol === 'http:' ? 'https:' : 'http:'}//${entry}`).port
++  return port === '' ? entryUrl.hostname : `${entryUrl.hostname}:${port}`
++}
++
++/**
++ * Whether a request authority matches one configured authority, with the
++ * same port rules the Connection Host/Origin fence uses.
++ * @param authority - request `Host` value.
++ * @param configured - pairing authorities.
++ * @param protocol - listener protocol.
++ * @returns true when the authority matches a configured entry.
++ */
++function isConfiguredAuthority(
++  authority: string,
++  configured: readonly string[],
++  protocol: 'http:' | 'https:',
++): boolean {
++  const authorityUrl = parseAuthority(authority, protocol)
++  if (authorityUrl === undefined) return false
++  return configured.some((entry) => {
++    const entryUrl = parseAuthority(entry, protocol)
++    if (entryUrl === undefined) return false
++    return canonicalAuthority(entry, entryUrl) === entryUrl.hostname
++      ? entryUrl.hostname === authorityUrl.hostname
++      : entryUrl.host === authorityUrl.host
++  })
++}
++
++/**
++ * The LAN pairing form. It carries no PIN and no token: the operator reads the
++ * PIN from the host's console and types it here.
++ */
++const PAIRING_PAGE = `<!doctype html>
++<html lang="en">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>dsh web pairing</title>
++</head>
++<body>
++<main>
++<h1>Pair this device</h1>
++<p>Enter the six-digit PIN printed by dsh web on the host computer.</p>
++<form method="post" action="./pair">
++<label for="pin">PIN</label>
++<input id="pin" name="pin" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
++<button type="submit">Pair</button>
++</form>
++</main>
++</body>
++</html>
++`
++
+ /**
+  * Build the directory entry when a verified browser login is admitted.
+  * @param browser - verified login credential and its provisional device ID.
+@@ -332,6 +462,12 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
+ export class BrowserAuth {
+   private readonly launchToken: string
+   private readonly maxAgeMilliseconds: number
++  private readonly pairingState: {
++    policy: BrowserPairingPolicy
++    pin: string
++    budget: { failures: number }
++  } | undefined
++  private readonly pairingAttempts = new Map<string, PairingAttempts>()
+ 
+   private ledger?: BrowserLoginLedger
+ 
+@@ -339,6 +475,7 @@ export class BrowserAuth {
+     processOwner: object,
+     private readonly secret: Buffer,
+     maxAgeDays: number,
++    policy: BrowserPairingPolicy | undefined,
+   ) {
+     this.launchToken = processLaunchToken(processOwner)
+     this.maxAgeMilliseconds = maxAgeDays * DAY_MILLISECONDS
+@@ -346,6 +483,9 @@ export class BrowserAuth {
+       || !Number.isSafeInteger(Date.now() + this.maxAgeMilliseconds)) {
+       throw new Error('host-authentication-token: cookieMaxAgeDays exceeds the safe timestamp range')
+     }
++    this.pairingState = policy === undefined
++      ? undefined
++      : { policy, pin: processPairingPin(processOwner), budget: processPairingBudget(processOwner) }
+   }
+ 
+   /**
+@@ -354,14 +494,32 @@ export class BrowserAuth {
+    * @param processOwner - root application context retaining one token across Token plugin reloads.
+    * @param credentials - persistent credential provider for the Web profile.
+    * @param maxAgeDays - positive absolute browser-cookie lifetime in days.
++   * @param pairing - resolved LAN pairing policy; omitted when no pairing authority is configured.
+    * @returns initialized authentication owner with the process owner's launch token.
+    */
+   static async create(
+     processOwner: object,
+     credentials: CredentialProvider,
+     maxAgeDays: number,
++    pairing?: BrowserPairingPolicy,
+   ): Promise<BrowserAuth> {
+-    return new BrowserAuth(processOwner, await initializeSecret(credentials), maxAgeDays)
++    const policy = pairing === undefined || pairing.authorities.length === 0 ? undefined : pairing
++    return new BrowserAuth(processOwner, await initializeSecret(credentials), maxAgeDays, policy)
++  }
++
++  /** Process-local LAN pairing facts, or undefined when no pairing authority is configured. */
++  get pairing(): BrowserPairing | undefined {
++    return this.pairingState === undefined ? undefined : { pin: this.pairingState.pin }
++  }
++
++  /**
++   * Whether the process-wide pairing budget is spent, so every further
++   * submission answers 429 until the process restarts.
++   * @returns true when no further PIN submissions can succeed in this process.
++   */
++  get pairingBudgetExhausted(): boolean {
++    const pairing = this.pairingState
++    return pairing !== undefined && pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts
+   }
+ 
+   /**
+@@ -430,6 +588,83 @@ export class BrowserAuth {
+     return false
+   }
+ 
++  /**
++   * Write the minimal LAN pairing form for an unauthenticated request on a
++   * configured pairing authority.
++   * @param req - request carrying the Host header and method.
++   * @param res - response owned when this method returns false.
++   * @param secure - whether the receiving listener serves TLS.
++   * @returns true when this method wrote the pairing page.
++   */
++  servePairingPage(
++    req: ConnectionIndexRequest,
++    res: ConnectionIndexResponse,
++    secure = false,
++  ): boolean {
++    if (req.method !== 'GET' || !this.isPairingAuthority(req, secure)) return false
++    this.writePairingPage(res)
++    return true
++  }
++
++  /**
++   * Exchange one submitted LAN pairing PIN for the browser-session cookie. A
++   * peer address locked by earlier failures receives 429 without a PIN check;
++   * a wrong PIN extends that peer's failure streak; the correct PIN clears the
++   * streak and mints the same authority-bound cookie as the token exchange.
++   * A process-wide budget bounds the guesses every peer together may spend, so
++   * a fresh source address resets the streak but not the budget: once it is
++   * spent, the correct PIN is refused too and only a process restart reopens
++   * pairing. The caller MUST apply Connection's Host/Origin trust fence first:
++   * this method admits any authority the policy names, and the fence is what
++   * stops a cross-site page from spending a peer's attempt budget. The
++   * registered `/pair` route is the only caller.
++   * @param req - pairing request facts including the TCP peer address.
++   * @param pin - submitted six-digit PIN.
++   * @param res - response this exchange owns for every outcome.
++   * @param secure - whether the receiving listener serves TLS.
++   * @returns false, or the pending logout check for an exchanged PIN.
++   */
++  authorizePairing(
++    req: ConnectionIndexRequest,
++    pin: string,
++    res: ConnectionIndexResponse,
++    secure = false,
++  ): false | Promise<false> {
++    const pairing = this.pairingState
++    const authority = requestAudience(req.headers, secure)
++    const peer = req.peerAddress
++    if (pairing === undefined || peer === undefined
++      || authority === undefined || !this.isPairingAuthority(req, secure)) {
++      this.writePairingRejection(res, 401)
++      return false
++    }
++    if (pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts) {
++      this.writePairingRejection(res, 429)
++      return false
++    }
++    const attempts = this.pairingAttempts.get(peer)
++    if (attempts !== undefined && attempts.lockedUntil > Date.now()) {
++      this.writePairingRejection(res, 429)
++      return false
++    }
++    // A served lock is spent: the next window starts from zero.
++    if (attempts !== undefined && attempts.lockedUntil !== 0) this.pairingAttempts.delete(peer)
++    if (tokenMatches(pin, pairing.pin)) {
++      this.pairingAttempts.delete(peer)
++      return this.exchange(req, res, secure, authority, undefined)
++    }
++    const failures = (this.pairingAttempts.get(peer)?.failures ?? 0) + 1
++    pairing.budget.failures += 1
++    this.pairingAttempts.set(peer, {
++      failures,
++      lockedUntil: failures >= pairing.policy.maxFailedAttempts
++        ? Date.now() + pairing.policy.lockoutMilliseconds
++        : 0,
++    })
++    this.writePairingRejection(res, 401)
++    return false
++  }
++
+   private exchange(
+     req: ConnectionIndexRequest, res: ConnectionIndexResponse, secure: boolean, authority: string,
+     renewal: { readonly nonce: string; readonly credential: BrowserSessionCredential } | undefined,
+@@ -580,6 +815,37 @@ export class BrowserAuth {
+     return payload
+   }
+ 
++  /** Whether the request Host is one this process pairs over the LAN. */
++  private isPairingAuthority(request: ConnectionTrustRequest, secure = false): boolean {
++    const pairing = this.pairingState
++    if (pairing === undefined) return false
++    const authority = header(request.headers, 'host')
++    return authority !== undefined
++      && isConfiguredAuthority(authority, pairing.policy.authorities, secure ? 'https:' : 'http:')
++  }
++
++  private writePairingPage(res: ConnectionIndexResponse): void {
++    // No referrer policy: this page's only request is the form's own POST, and
++    // under `no-referrer` browsers send that POST with the literal `Origin:
++    // null` instead of this authority, which the Host/Origin fence refuses.
++    res.writeHead(200, {
++      'cache-control': 'no-store',
++      'content-type': 'text/html; charset=utf-8',
++      'x-frame-options': 'DENY',
++    })
++    res.end(PAIRING_PAGE)
++  }
++
++  private writePairingRejection(res: ConnectionIndexResponse, status: 401 | 429): void {
++    res.writeHead(status, {
++      'cache-control': 'no-store',
++      'content-type': 'text/plain; charset=utf-8',
++    })
++    res.end(status === 429
++      ? 'too many pairing attempts; wait before trying again, or restart dsh web to mint a new PIN.\n'
++      : 'dsh web pairing rejected; check the PIN printed by dsh web.\n')
++  }
++
+   private writeUnauthorized(req: ConnectionIndexRequest, res: ConnectionIndexResponse): void {
+     res.writeHead(401, {
+       'cache-control': 'no-store',
+diff --git a/packages/host/authentication-token/src/index.ts b/packages/host/authentication-token/src/index.ts
+index 26e16e24ab..dc42f5d0b0 100644
+--- a/packages/host/authentication-token/src/index.ts
++++ b/packages/host/authentication-token/src/index.ts
+@@ -1,4 +1,5 @@
+ /** Default token authentication, HTTP exchanges, and entry URL contribution. */
++import type { IncomingMessage, ServerResponse } from 'node:http'
+ import { Context } from '@deepseek-ai/cordis'
+ import z from '@deepseek-ai/schemastery'
+ import type {} from '@deepseek-ai/dsh-credentials'
+@@ -7,7 +8,7 @@ import type { LogoutFailure, LogoutMode } from '@deepseek-ai/dsh-device-hub/type
+ import { CONNECT_PATH } from '@deepseek-ai/dsh-client-connection'
+ import type { ConnectionTrustRequest, PeerScope } from '@deepseek-ai/dsh-client-connection'
+ import type {} from '@deepseek-ai/dsh-host-webserver'
+-import { BrowserAuth, browserDeviceIdentity } from './browser-auth.ts'
++import { BrowserAuth, browserDeviceIdentity, type BrowserPairingPolicy } from './browser-auth.ts'
+ import { TokenLogins } from './login-management.ts'
+ import { TokenLoginPeers } from './login-peers.ts'
+ import { openLoginStore } from './login-store.ts'
+@@ -17,6 +18,62 @@ export const name = 'host-authentication-token'
+ /** Services owning request admission and the persistent signing key. */
+ export const inject = ['connection', 'connection.authentication', 'credentials']
+ 
++/** Exact webserver route owning LAN pairing form submissions. */
++const PAIRING_PATH = '/pair'
++
++/** Maximum accepted pairing form body; the form carries one six-digit field. */
++const MAX_PAIRING_BODY_BYTES = 1024
++
++/** Media type the pairing form submits; any other type is refused before the body is read. */
++const PAIRING_MEDIA_TYPE = 'application/x-www-form-urlencoded'
++
++/** Failed PIN submissions from one peer address before that address is locked out. */
++const DEFAULT_MAX_PAIRING_ATTEMPTS = 5
++
++/** Milliseconds one locked peer address stays rejected. */
++const DEFAULT_PAIRING_LOCKOUT_MILLISECONDS = 300_000
++
++/** Failed PIN submissions from every peer together before pairing stops until restart. */
++const DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS = 50
++
++/**
++ * LAN pairing policy: browsers arriving on these authorities receive the PIN
++ * form instead of the ordinary unauthenticated response. An empty authority
++ * list disables both the form and the pairing route.
++ */
++export interface TokenPairingConfig {
++  /** Authorities whose unauthenticated browsers receive the pairing page. @default [] */
++  authorities: string[]
++  /** Failed submissions from one peer address before lockout. @default 5 */
++  maxFailedAttempts?: number
++  /** Milliseconds one locked peer address stays rejected. @default 300000 */
++  lockoutMilliseconds?: number
++  /**
++   * Failed submissions from every peer together before pairing stops until the
++   * process restarts. Bounds what a set of source addresses can spend between
++   * them, which a per-peer lockout alone cannot. @default 50
++   */
++  maxTotalFailedAttempts?: number
++}
++
++const TokenPairingConfigSchema: z<TokenPairingConfig> = z.object({
++  authorities: z.array(String).default([]),
++  maxFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_ATTEMPTS),
++  lockoutMilliseconds: z.natural().min(1).default(DEFAULT_PAIRING_LOCKOUT_MILLISECONDS),
++  maxTotalFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS),
++})
++
++/** Resolve a loaded pairing config into the policy BrowserAuth enforces. */
++function resolvePairing(config: TokenPairingConfig | undefined): BrowserPairingPolicy | undefined {
++  if (config === undefined || config.authorities.length === 0) return undefined
++  return {
++    authorities: config.authorities,
++    maxFailedAttempts: config.maxFailedAttempts ?? DEFAULT_MAX_PAIRING_ATTEMPTS,
++    lockoutMilliseconds: config.lockoutMilliseconds ?? DEFAULT_PAIRING_LOCKOUT_MILLISECONDS,
++    maxTotalFailedAttempts: config.maxTotalFailedAttempts ?? DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS,
++  }
++}
++
+ /** Default browser and API cookie lifetime. */
+ export interface Config {
+   /** Absolute cookie lifetime in days; default 30. */
+@@ -27,9 +84,11 @@ export interface Config {
+   logoutRealm?: string
+   /** Time to wait for graceful mux closure after Token commits a device revocation. */
+   logoutCloseTimeoutMs?: number
++  /** LAN pairing: unauthenticated browsers on these authorities receive the PIN form. */
++  pairing?: TokenPairingConfig
+ }
+ 
+-type ResolvedConfig = Config & Required<Pick<Config, 'browserLogout' | 'logoutCloseTimeoutMs'>>
++type ResolvedConfig = Config & Required<Pick<Config, 'browserLogout' | 'logoutCloseTimeoutMs' | 'pairing'>>
+ 
+ /** Validate Cookie lifetime, logout policy and transport deadlines. */
+ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
+@@ -37,6 +96,7 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
+   browserLogout: z.union(['none', 'revoke']).default('revoke'),
+   logoutRealm: z.string().min(1),
+   logoutCloseTimeoutMs: z.natural().min(1).max(2_147_483_647).default(3000),
++  pairing: TokenPairingConfigSchema.default({ authorities: [] }),
+ })
+ 
+ /**
+@@ -46,7 +106,8 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
+  */
+ export async function apply(ctx: Context, config: Config): Promise<void> {
+   const resolved = Config(config)
+-  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, resolved.cookieMaxAgeDays)
++  const pairing = resolvePairing(resolved.pairing)
++  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, resolved.cookieMaxAgeDays, pairing)
+   const apiPeers = new Map<PeerScope['id'], PeerScope>()
+   const peers = new TokenLoginPeers(ctx, resolved.logoutCloseTimeoutMs)
+   const directory = (): string => {
+@@ -86,6 +147,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+     },
+   })
+   ctx.inject(['webServer'], (webCtx) => {
++    if (pairing !== undefined) {
++      for (const authority of pairing.authorities) {
++        const admission = ctx.connection.admit({ headers: { host: authority }, method: 'GET', url: '/' })
++        if ('rejection' in admission && admission.rejection === 403) {
++          throw new Error(
++            `host-authentication-token: pairing authority ${JSON.stringify(authority)} must also appear in Connection trustedHosts`,
++          )
++        }
++      }
++    }
+     let active = true
+     const sockets = new Map<PeerScope, () => Promise<void>>()
+     webCtx.effect(() => async () => {
+@@ -97,11 +168,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+       const facts: ConnectionTrustRequest = request
+       if (facts.socket?.destroyed || response.destroyed || facts.signal?.aborted) return
+       const url = new URL(request.url ?? '/', 'http://dsh.invalid')
++      const secure = webCtx.webServer.protocol === 'https:'
++      if (pairing !== undefined && request.method === 'GET' && url.pathname === '/'
++        && !url.searchParams.has('token') && !url.searchParams.has('login')) {
++        const admission = ctx.connection.admit(facts)
++        if ('rejection' in admission && admission.rejection === 401
++          && auth.servePairingPage(request, response, secure)) return
++      }
+       if (url.pathname !== '/' || !url.searchParams.has('token')) {
+         await next()
+         return
+       }
+-      const secure = webCtx.webServer.protocol === 'https:'
+       await auth.authorizeIndex(request, response, secure)
+     })
+     webCtx.effect(() => webCtx.webServer.register({
+@@ -122,6 +199,28 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+         })
+       },
+     }), 'host-authentication-token: API connect')
++    if (pairing !== undefined) {
++      let exhaustedReported = false
++      webCtx.effect(() => webCtx.webServer.register({
++        kind: 'exact', path: PAIRING_PATH, auth: 'anonymous',
++        handler(request, response) {
++          if (!active) {
++            response.writeHead(401)
++            response.end('unauthorized')
++            return
++          }
++          if (!exhaustedReported && auth.pairingBudgetExhausted) {
++            exhaustedReported = true
++            webCtx.logger.warn(
++              'host-authentication-token: LAN pairing stopped for this process; restart dsh web to mint a new PIN',
++            )
++          }
++          return handlePairingSubmission(
++            auth, request, response, webCtx.webServer.protocol === 'https:',
++          )
++        },
++      }), 'host-authentication-token: LAN pairing')
++    }
+     webCtx.on('webserver/upgrade', (request, socket, _head, peer, next) =>
+       peers.upgrade(socket, peer, () => auth.authenticateBrowser(request, webCtx.webServer.protocol === 'https:'), next))
+     webCtx.on('webserver/upgrade', async (request, socket, _head, admittedPeer, next) => {
+@@ -198,6 +297,81 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
+     })
+   })
+   ctx.on('webserver/entry-url', (baseUrl, entries) => {
+-    entries.push({ label: 'dsh web', url: auth.authenticatedUrl(baseUrl), open: true })
++    const info = auth.pairing
++    entries.push({
++      label: 'dsh web',
++      url: auth.authenticatedUrl(baseUrl),
++      open: true,
++      ...info === undefined ? {} : { note: `pairing PIN: ${info.pin}` },
++    })
+   })
+ }
++
++/**
++ * Serve one `/pair` submission: method, media type, body-size limits, form
++ * parse, then the PIN exchange. The route's anonymous admission applies
++ * Connection's Host/Origin fence before this handler runs.
++ * @param auth - pairing owner that verifies the PIN and issues the cookie.
++ * @param request - pairing request.
++ * @param response - response this handler owns for every outcome.
++ * @param secure - whether the receiving listener serves TLS.
++ */
++async function handlePairingSubmission(
++  auth: BrowserAuth,
++  request: IncomingMessage,
++  response: ServerResponse,
++  secure: boolean,
++): Promise<void> {
++  if (request.method !== 'POST') {
++    response.writeHead(405, { 'cache-control': 'no-store' })
++    response.end()
++    return
++  }
++  const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
++  if (mediaType !== PAIRING_MEDIA_TYPE) {
++    response.writeHead(415, { 'cache-control': 'no-store' })
++    response.end()
++    return
++  }
++  const body = await readPairingBody(request)
++  if (body === undefined) {
++    response.writeHead(413, { 'cache-control': 'no-store', 'connection': 'close' })
++    response.end()
++    request.destroy()
++    return
++  }
++  const form = new URLSearchParams(body)
++  const pin = form.get('pin')
++  if (pin === null || form.getAll('pin').length !== 1) {
++    response.writeHead(400, { 'cache-control': 'no-store' })
++    response.end()
++    return
++  }
++  await auth.authorizePairing({
++    method: request.method,
++    url: request.url,
++    headers: request.headers,
++    peerAddress: request.socket.remoteAddress ?? undefined,
++  }, pin, response, secure)
++}
++
++/**
++ * Buffer one pairing body up to the cap.
++ * @param request - incoming pairing request.
++ * @returns body text, or undefined when it exceeds the cap.
++ */
++async function readPairingBody(request: IncomingMessage): Promise<string | undefined> {
++  const declaredLength = request.headers['content-length']
++  if (declaredLength !== undefined && Number(declaredLength) > MAX_PAIRING_BODY_BYTES) {
++    return undefined
++  }
++  const chunks: Buffer[] = []
++  let received = 0
++  for await (const chunk of request) {
++    const buffer = chunk as Buffer
++    received += buffer.byteLength
++    if (received > MAX_PAIRING_BODY_BYTES) return undefined
++    chunks.push(buffer)
++  }
++  return Buffer.concat(chunks).toString('utf8')
++}
+diff --git a/packages/host/authentication-token/src/types.ts b/packages/host/authentication-token/src/types.ts
+index f7d254a06d..3abbcb46fc 100644
+--- a/packages/host/authentication-token/src/types.ts
++++ b/packages/host/authentication-token/src/types.ts
+@@ -5,6 +5,8 @@ import type { ConnectionTrustRequest } from '@deepseek-ai/dsh-client-connection'
+ export interface ConnectionIndexRequest extends ConnectionTrustRequest {
+   readonly method?: string | undefined
+   readonly url?: string | undefined
++  /** TCP peer address used to throttle pairing attempts; absent on synthesized requests. */
++  readonly peerAddress?: string | undefined
+ }
+ 
+ /** Response operations used by the token implementation; an array header value writes one header line per element. */
+diff --git a/packages/host/authentication-token/tests/browser-auth.host.spec.ts b/packages/host/authentication-token/tests/browser-auth.host.spec.ts
+index 653897e70b..138b057362 100644
+--- a/packages/host/authentication-token/tests/browser-auth.host.spec.ts
++++ b/packages/host/authentication-token/tests/browser-auth.host.spec.ts
+@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
+ import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
+ import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
+ import { BrowserAuth, browserDeviceIdentity } from '../src/browser-auth.ts'
+-import type { BrowserLoginLedger, BrowserLoginAdmission } from '../src/browser-auth.ts'
++import type { BrowserLoginLedger, BrowserLoginAdmission, BrowserPairingPolicy } from '../src/browser-auth.ts'
+ import type { ConnectionIndexRequest, ConnectionIndexResponse } from '../src/types.ts'
+ import { RecordCredentials } from './browser-credentials.ts'
+ 
+@@ -61,13 +61,15 @@ function createAuth(
+   store: RecordCredentials,
+   maxAgeDays = 30,
+   processOwner: object = {},
++  pairing?: BrowserPairingPolicy,
+ ): Promise<BrowserAuth> {
+-  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays)
++  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays, pairing)
+ }
+ 
+ function request(url: string, authority = '127.0.0.1:3080', init?: {
+   cookie?: string
+   method?: string
++  peerAddress?: string
+ }): ConnectionIndexRequest {
+   return {
+     method: init?.method ?? 'GET',
+@@ -76,6 +78,7 @@ function request(url: string, authority = '127.0.0.1:3080', init?: {
+       host: authority,
+       ...init?.cookie === undefined ? {} : { cookie: init.cookie },
+     },
++    ...init?.peerAddress === undefined ? {} : { peerAddress: init.peerAddress },
+   }
+ }
+ 
+@@ -754,3 +757,80 @@ describe('BrowserAuth', () => {
+       .rejects.toThrow('host-authentication-token: cookieMaxAgeDays exceeds the safe timestamp range')
+   })
+ })
++
++describe('LAN pairing', () => {
++  const authority = '192.168.1.5:3081'
++  const policy: BrowserPairingPolicy = {
++    authorities: ['192.168.1.5'],
++    maxFailedAttempts: 2,
++    lockoutMilliseconds: 5_000,
++    maxTotalFailedAttempts: 4,
++  }
++  const pairingRequest = (method = 'POST', peerAddress = '192.168.1.23') =>
++    request('/pair', authority, { method, peerAddress })
++
++  it('serves the form only on a configured authority and exchanges its PIN', async () => {
++    const auth = await createAuth(new RecordCredentials(), 30, {}, policy)
++    const pin = auth.pairing?.pin
++    expect(pin).toMatch(/^\d{6}$/u)
++
++    const page = response()
++    expect(auth.servePairingPage(request('/', authority, { method: 'GET' }), page.value)).toBe(true)
++    expect(page.state).toMatchObject({
++      status: 200,
++      headers: { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8' },
++    })
++    expect(page.state.body).toContain('<form method="post" action="./pair">')
++    expect(page.state.body).not.toContain(pin)
++    expect(auth.servePairingPage(request('/', 'other.example:3081'), response().value)).toBe(false)
++    expect(auth.servePairingPage(pairingRequest('POST'), response().value)).toBe(false)
++
++    const wrong = response()
++    expect(auth.authorizePairing(pairingRequest(), pin === '000000' ? '111111' : '000000', wrong.value)).toBe(false)
++    expect(wrong.state.status).toBe(401)
++
++    const missingPeer = response()
++    expect(auth.authorizePairing(request('/pair', authority, { method: 'POST' }), pin!, missingPeer.value)).toBe(false)
++    expect(missingPeer.state.status).toBe(401)
++
++    const paired = response()
++    expect(auth.authorizePairing(pairingRequest(), pin!, paired.value)).toBe(false)
++    expect(paired.state.status).toBe(303)
++    expect(paired.state.headers?.location).toBe('./')
++    const cookie = setCookies(paired.state)[0]?.split(';', 1)[0]
++    expect(cookie).toMatch(/^dsh-auth-/u)
++    expect(auth.authenticateBrowser(request('/', authority, { cookie: cookie! }), false)).toBeDefined()
++  })
++
++  it('locks one peer out and bounds every peer with the process budget', async () => {
++    vi.useFakeTimers()
++    vi.setSystemTime(new Date('2026-12-18T00:00:00.000Z'))
++    const auth = await createAuth(new RecordCredentials(), 30, {}, policy)
++    const pin = auth.pairing!.pin
++    const wrongPin = pin === '000000' ? '111111' : '000000'
++
++    for (let attempt = 0; attempt < policy.maxFailedAttempts; attempt++) {
++      const reply = response()
++      expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), wrongPin, reply.value)).toBe(false)
++      expect(reply.state.status).toBe(401)
++    }
++    const locked = response()
++    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), pin, locked.value)).toBe(false)
++    expect(locked.state.status).toBe(429)
++
++    vi.advanceTimersByTime(policy.lockoutMilliseconds)
++    const unlocked = response()
++    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), pin, unlocked.value)).toBe(false)
++    expect(unlocked.state.status).toBe(303)
++
++    for (let attempt = 0; attempt < policy.maxTotalFailedAttempts - policy.maxFailedAttempts; attempt++) {
++      const reply = response()
++      expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.24'), wrongPin, reply.value)).toBe(false)
++      expect(reply.state.status).toBe(401)
++    }
++    expect(auth.pairingBudgetExhausted).toBe(true)
++    const exhausted = response()
++    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.25'), pin, exhausted.value)).toBe(false)
++    expect(exhausted.state.status).toBe(429)
++  })
++})
+diff --git a/packages/host/authentication-token/tests/plugin.host.spec.ts b/packages/host/authentication-token/tests/plugin.host.spec.ts
+index db155e11ec..dbb873e048 100644
+--- a/packages/host/authentication-token/tests/plugin.host.spec.ts
++++ b/packages/host/authentication-token/tests/plugin.host.spec.ts
+@@ -7,13 +7,18 @@ import { once } from 'node:events'
+ import { PassThrough } from 'node:stream'
+ import type { WebEntryUrl, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
+ import * as Token from '../src/index.ts'
++import type { Config as TokenConfig } from '../src/index.ts'
+ import { RecordCredentials } from './browser-credentials.ts'
+ import { BrowserAuth } from '../src/browser-auth.ts'
+ 
+ const roots: Context[] = []
+ afterEach(async () => { for (const ctx of roots.splice(0)) await ctx.fiber.dispose() })
+ 
+-async function mounted(secure = false, before?: (ctx: Context) => void) {
++async function mounted(
++  secure = false,
++  before?: (ctx: Context) => void,
++  options?: { config?: Partial<TokenConfig>; admit?: HostConnectionHandle['admit'] },
++) {
+   const ctx = new Context(); roots.push(ctx)
+   const providers: AuthenticationProvider[] = []
+   const routes: WebRoute[] = []
+@@ -38,7 +43,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
+     },
+     fetch: { register() { throw new Error('Fetch routes are outside this fixture') } },
+     createSharedFetchHandler() { throw new Error('Fetch dispatch is outside this fixture') },
+-    admit() { throw new Error('Combined admission is outside this fixture') },
++    admit: options?.admit ?? (() => { throw new Error('Combined admission is outside this fixture') }),
+     createPeer,
+   }
+   ctx.provide('credentials', new RecordCredentials())
+@@ -55,7 +60,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
+         providers.push(provider)
+         return () => { providers.splice(providers.indexOf(provider), 1) }
+       })
+-      await Token.apply(scope, { cookieMaxAgeDays: 30 })
++      await Token.apply(scope, { cookieMaxAgeDays: 30, ...options?.config })
+     },
+   })
+   await fiber.await()
+@@ -74,6 +79,18 @@ function response() {
+ function request(url: string, method = 'GET'): IncomingMessage {
+   return { url, method, headers: { host: 'localhost:3080' }, socket: { destroyed: false } } as IncomingMessage
+ }
++function pairRequest(body: string, host: string, peerAddress = '192.168.1.23'): IncomingMessage {
++  return {
++    url: '/pair', method: 'POST',
++    headers: {
++      host,
++      'content-type': 'application/x-www-form-urlencoded',
++      'content-length': String(Buffer.byteLength(body)),
++    },
++    socket: { destroyed: false, remoteAddress: peerAddress },
++    async *[Symbol.asyncIterator]() { yield Buffer.from(body) },
++  } as IncomingMessage
++}
+ 
+ it('keeps login URL construction internal and registers only the standard plugin exports', async () => {
+   expect(Object.keys(Token).sort()).toEqual(['Config', 'apply', 'inject', 'name'])
+@@ -229,3 +246,51 @@ it('contributes its complete login URL only while the provider is mounted', asyn
+   ctx.emit('webserver/entry-url', 'https://public.test/ui/', after)
+   expect(after).toEqual([])
+ })
++
++it('serves the pairing form and exchanges its PIN on configured authorities', async () => {
++  const authority = 'pairing.test'
++  const admit = vi.fn<HostConnectionHandle['admit']>((request) => {
++    const host = request.headers instanceof Headers
++      ? request.headers.get('host')
++      : request.headers.host
++    return host === authority ? { rejection: 401 } : { rejection: 403 }
++  })
++  const { ctx, routes } = await mounted(false, undefined, {
++    config: { pairing: { authorities: [authority] } },
++    admit,
++  })
++  const entries: WebEntryUrl[] = []
++  ctx.emit('webserver/entry-url', 'http://localhost:3080/', entries)
++  expect(entries).toHaveLength(1)
++  const note = entries[0]!.note
++  expect(note).toMatch(/^pairing PIN: \d{6}$/u)
++  const pin = note!.slice('pairing PIN: '.length)
++
++  const pageRequest = request('/')
++  pageRequest.headers.host = authority
++  const page = response()
++  const next = vi.fn(async () => {})
++  await ctx.waterfall('webserver/request', pageRequest, page.res, next)
++  expect(page.state.status).toBe(200)
++  expect(page.state.body).toContain('<form method="post" action="./pair">')
++  expect(next).not.toHaveBeenCalled()
++
++  const other = response()
++  const otherNext = vi.fn(async () => {})
++  await ctx.waterfall('webserver/request', request('/'), other.res, otherNext)
++  expect(otherNext).toHaveBeenCalledOnce()
++
++  const route = routes.find(candidate => candidate.path === '/pair')
++  if (route === undefined) throw new Error('pairing route was not registered')
++  expect(route.auth).toBe('anonymous')
++  const reply = response()
++  await route.handler(pairRequest(`pin=${pin}`, authority), reply.res)
++  expect(reply.state.status).toBe(303)
++  expect(reply.state.headers?.['set-cookie']).toBeDefined()
++
++  const accepted = response()
++  const badMethod = request('/pair', 'GET')
++  badMethod.headers.host = authority
++  await route.handler(badMethod, accepted.res)
++  expect(accepted.state.status).toBe(405)
++})
+diff --git a/packages/host/frontend-static/tests/frontend-static.spec.ts b/packages/host/frontend-static/tests/frontend-static.spec.ts
+index 984ec235b3..fcf2abd6e4 100644
+--- a/packages/host/frontend-static/tests/frontend-static.spec.ts
++++ b/packages/host/frontend-static/tests/frontend-static.spec.ts
+@@ -7,6 +7,7 @@
+  */
+ 
+ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { request as httpRequest } from 'node:http'
+ import { tmpdir } from 'node:os'
+ import { join } from 'node:path'
+ import { pathToFileURL } from 'node:url'
+@@ -18,7 +19,7 @@ import * as Connection from '@deepseek-ai/dsh-client-connection'
+ import * as Token from '@deepseek-ai/dsh-host-authentication-token'
+ import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
+ import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
+-import HttpServer from '@deepseek-ai/dsh-host-webserver'
++import HttpServer, { type WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
+ import * as FrontendStatic from '../src/index.ts'
+ 
+ const heldIndex = vi.hoisted(() => ({
+@@ -54,7 +55,9 @@ afterEach(async () => {
+ })
+ 
+ /** Write a dist fixture and the authenticated Web rows, then boot them through the real Loader. */
+-async function loadComposition(): Promise<Context> {
++async function loadComposition(options?: {
++  pairingAuthorities?: string[]
++}): Promise<Context> {
+   root = await mkdtemp(join(tmpdir(), 'dsh-frontend-static-'))
+   const dist = join(root, 'dist')
+   await mkdir(dist)
+@@ -67,6 +70,8 @@ async function loadComposition(): Promise<Context> {
+   await writeFile(join(dist, 'icon-192.png'), 'PNG')
+   await mkdir(join(dist, 'empty'))
+   const configPath = join(root, 'cordis.yml')
++  const pairingAuthorities = options?.pairingAuthorities ?? []
++  const pairingList = pairingAuthorities.map(entry => `'${entry}'`).join(', ')
+   await writeFile(configPath, [
+     "- name: '@deepseek-ai/dsh-credentials-local'",
+     '  config:',
+@@ -77,7 +82,16 @@ async function loadComposition(): Promise<Context> {
+     "    host: '127.0.0.1'",
+     '    port: 0',
+     "- name: '@deepseek-ai/dsh-client-connection'",
++    ...pairingAuthorities.length === 0 ? [] : [
++      '  config:',
++      `    trustedHosts: [${pairingList}]`,
++    ],
+     "- name: '@deepseek-ai/dsh-host-authentication-token'",
++    ...pairingAuthorities.length === 0 ? [] : [
++      '  config:',
++      '    pairing:',
++      `      authorities: [${pairingList}]`,
++    ],
+     '- id: frontend',
+     "  name: '@deepseek-ai/dsh-host-frontend-static'",
+     '  config:',
+@@ -126,6 +140,49 @@ async function request(
+   }
+ }
+ 
++/**
++ * One request through raw node:http, because a phone sends a Host naming a LAN
++ * authority and the browser Fetch API owns that header.
++ */
++function lanRequest(
++  port: number,
++  method: string,
++  path: string,
++  options?: { authority?: string; cookie?: string; body?: string },
++): Promise<{ status: number; type: string | null; body: string; setCookie: string | null }> {
++  const body = options?.body
++  return new Promise((resolve, reject) => {
++    const request = httpRequest({
++      host: '127.0.0.1',
++      port,
++      path,
++      method,
++      headers: {
++        host: options?.authority ?? `192.168.1.5:${String(port)}`,
++        ...body === undefined ? {} : {
++          'content-type': 'application/x-www-form-urlencoded',
++          'content-length': String(Buffer.byteLength(body)),
++        },
++        ...options?.cookie === undefined ? {} : { cookie: options.cookie },
++      },
++    }, (response) => {
++      const chunks: Buffer[] = []
++      response.on('data', (chunk: Buffer) => chunks.push(chunk))
++      response.on('end', () => {
++        resolve({
++          status: response.statusCode ?? 0,
++          type: response.headers['content-type'] ?? null,
++          body: Buffer.concat(chunks).toString('utf8'),
++          setCookie: response.headers['set-cookie']?.[0] ?? null,
++        })
++      })
++    })
++    request.on('error', reject)
++    if (body !== undefined) request.write(body)
++    request.end()
++  })
++}
++
+ describe('real Loader composition', () => {
+   it('serves explicit index entries and files while preserving HTTP error semantics', { timeout: 60_000 }, async () => {
+     const loaded = await loadComposition()
+@@ -320,6 +377,37 @@ describe('real Loader composition', () => {
+     expect(rendered).not.toHaveBeenCalled()
+   })
+ 
++  it('serves the LAN pairing page and exchanges its PIN for the session cookie', { timeout: 60_000 }, async () => {
++    const loaded = await loadComposition({ pairingAuthorities: ['192.168.1.5'] })
++    const port = loaded.webServer.port
++    if (port === undefined) throw new Error('webserver did not bind a port')
++    const entries: WebEntryUrl[] = []
++    loaded.emit(loaded.webServer, 'webserver/entry-url', `http://192.168.1.5:${String(port)}/`, entries)
++    const note = entries.find(entry => entry.note !== undefined)?.note
++    const pin = note?.slice('pairing PIN: '.length)
++    expect(pin).toMatch(/^\d{6}$/u)
++    const wrong = pin === '000000' ? '111111' : '000000'
++    const authority = `192.168.1.5:${String(port)}`
++
++    const page = await lanRequest(port, 'GET', '/', { authority })
++    expect(page).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
++    expect(page.body).toContain('<form method="post" action="./pair">')
++    expect(page.body).not.toContain(pin)
++    expect((await lanRequest(port, 'GET', '/', { authority: 'other.example' })).status).toBe(403)
++    expect((await lanRequest(port, 'POST', '/pair', { authority, body: `pin=${wrong}` })).status).toBe(401)
++
++    const paired = await lanRequest(port, 'POST', '/pair', {
++      authority,
++      body: new URLSearchParams({ pin: pin! }).toString(),
++    })
++    expect(paired.status).toBe(303)
++    expect(paired.setCookie).not.toBeNull()
++    const cookie = paired.setCookie!.split(';', 1)[0]!
++    const shell = await lanRequest(port, 'GET', '/', { authority, cookie })
++    expect(shell).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
++    expect(shell.body).toContain('shell')
++  })
++
+   it.each(['request', 'peer'] as const)('does not inject an index after its %s ends during file reading', { timeout: 60_000 }, async (ended) => {
+     const loaded = await loadComposition()
+     const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+diff --git a/packages/host/webserver/src/index.ts b/packages/host/webserver/src/index.ts
+index d676f1b9c4..6aca4a3221 100644
+--- a/packages/host/webserver/src/index.ts
++++ b/packages/host/webserver/src/index.ts
+@@ -32,6 +32,8 @@ export interface WebEntryUrl {
+   readonly url: string
+   /** Whether this entry is eligible for the application's automatic browser handoff. */
+   readonly open: boolean
++  /** Optional non-secret detail printed after the URL in parentheses, such as a pairing PIN. */
++  readonly note?: string
+ }
+ 
+ declare module '@deepseek-ai/cordis' {

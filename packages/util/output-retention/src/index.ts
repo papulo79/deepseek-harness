@@ -1,32 +1,7 @@
 /**
- * A dependency-light **retention** library: bounded model-facing output for
- * tools that must cap how much context they return. A caller feeds items or
- * text chunks into a bounded object, then gets the retained content plus exact
- * omission metadata ({@link RetainedItems} / {@link RetainedText}).
- *
- * The library owns ONLY the mechanical question "what did we keep, what did we
- * omit?". Tool-specific code still owns
- * business semantics: file grouping, line numbering, exit codes, provider error
- * states, per-line preview truncation, spill files, and the model-facing prose.
- * In particular {@link RetainedText.truncated}/{@link RetainedItems.truncated}
- * means "the retainer omitted otherwise-available content because of a budget" —
- * NOT "the upstream was incomplete". Permission failures, skipped binaries,
- * provider partial failures, and unreadable candidates stay in tool-domain
- * fields, never folded into `truncated`.
- *
- * This is deliberately a library, not a cordis service or plugin: it takes no
- * `ctx`, registers nothing, and emits no events. The two retainers are the only
- * stateful pieces and their state is per-instance (one accumulation), never
- * cross-call. Tool packages import it directly when they need bounded output.
- *
- * The two retainers differ in resource model, which is why they are two names
- * rather than one generic collector:
- * - {@link ItemRetainer} bounds ordered logical units (paths, grep matches,
- *   search sources). `head` retention only in v1.
- * - {@link TextRetainer} bounds byte-oriented text streams (bash stdout/stderr,
- *   web bodies). `head` / `tail` / `headTail`, preserving UTF-8 boundaries at
- *   {@link TextRetainer.finish}.
- *
+ * Bounds item lists and UTF-8 text streams per accumulation. The truncated flag counts only omissions due
+ * to retention limits. Tools report upstream failures and skipped inputs separately.
+ * @see [Use this package](../README.md#use-this-package)
  * @module @deepseek-ai/dsh-output-retention
  */
 
@@ -440,4 +415,21 @@ export function formatRetentionNotice(
   return [describeOmitted(notice.omitted, notice.unit), recovery(notice)]
     .filter(part => part.length > 0)
     .join(' ')
+}
+
+/**
+ * Cap `text` at `maxChars` UTF-16 code units without introducing a lone high
+ * surrogate: a cut that lands inside a surrogate pair drops the unpaired half,
+ * so the result is one code unit shorter than the cap. An unpaired surrogate is
+ * not well-formed text — a strict JSON reader rejects a durable Session log that
+ * carries one. An unpaired surrogate `text` already carries is not repaired here.
+ *
+ * @param text The text to cap.
+ * @param maxChars The maximum number of UTF-16 code units to retain.
+ * @returns A prefix of `text` no longer than `maxChars`; the cut never introduces a lone high surrogate.
+ */
+export function truncateWithoutSplittingSurrogatePair(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const capped = text.slice(0, maxChars)
+  return /[\uD800-\uDBFF]$/.test(capped) ? capped.slice(0, -1) : capped
 }

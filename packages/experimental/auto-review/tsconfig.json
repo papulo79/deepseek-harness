@@ -21,13 +21,16 @@
       "path": "../../context/agent-instructions"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../compaction/compaction/tsconfig.host.json"
     },
     {
       "path": "../../llm/llm"
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../core/session-store"
     },
     {
       "path": "../../subagent/subagent"
@@ -39,7 +42,16 @@
       "path": "../../core/tools"
     },
     {
+      "path": "../../interaction/user-approval"
+    },
+    {
       "path": "../../util/values"
+    },
+    {
+      "path": "../../session/working-directory"
+    },
+    {
+      "path": "../../core/tool-registry-ptc"
     }
   ]
 }

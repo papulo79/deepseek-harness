@@ -1,18 +1,31 @@
 /**
- * Compaction vocabulary: the result type and the `compaction/*` session events.
+ * Compaction vocabulary: the result type, the checkpoint message source, and the `compaction/*` session events.
  * Those declaration-merged events record the lock and summary inputs without entering the surface, so they are not
  * surface events; a separate replacement `user/message` carries the summary.
- * Backend packages own configuration and retention policy; see
- * `.agents/notes/implemented/feature/2026-06-18-compaction-capability-seam.md`.
+ * Backend packages own configuration and retention policy; see the
+ * [compaction reference](../README.md#understand-the-implementation).
  * @module @deepseek-ai/dsh-compaction/types
  */
 
 import type { ContentBlock, TokenUsage } from '@deepseek-ai/dsh-llm'
-import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type { CompactionId } from './brand.ts'
 
 export type { CompactionId }
+
+/** Message source carried by a concrete compaction checkpoint. */
+export type CompactionCheckpointSource = {
+  readonly kind: 'compact-checkpoint'
+  readonly compactionId: CompactionId
+  readonly sourceCommandId?: CommandId
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'compact-checkpoint': CompactionCheckpointSource
+  }
+}
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {

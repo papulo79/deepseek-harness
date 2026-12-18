@@ -17,12 +17,11 @@ export function markDocumentPlatform(): void {
 }
 
 /**
- * Mirrors the window's macOS fullscreen state onto `<html data-fullscreen>` so
- * CSS drops the traffic-light clearance while the lights are hidden. The main
+ * Mirrors fullscreen state on macOS, Windows and Linux onto `<html data-fullscreen>` so
+ * CSS can hide the Linux caption and drop the space reserved for hidden window controls. The main
  * process sends the state on every transition and after each load.
  */
 export function syncWindowFullscreen(): void {
-  if (process.platform !== 'darwin') return
   ipcRenderer.on(DESKTOP_IPC.windowFullscreen, (_event, fullscreen: boolean) => {
     const root = document.documentElement as HTMLElement | null
     if (root === null) return

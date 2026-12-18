@@ -21,6 +21,9 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../feedback/command-feedback"
     },
     {
@@ -34,6 +37,12 @@
     },
     {
       "path": "../../identity/anonymous-user-id"
+    },
+    {
+      "path": "../../telemetry/otel"
+    },
+    {
+      "path": "../../telemetry/host-environment"
     }
   ]
 }
