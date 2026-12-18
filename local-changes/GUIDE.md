@@ -73,7 +73,10 @@ lanzador con:
   está soportado en esta rama.
 - `DSH_PAIRING_HOST=dsp.bitmachin.net` — autoridad que recibe el formulario de
   PIN.
-- `ExecStart=/home/reverendo/Desarrollo/deepseek-harness/local-changes/arrancar-web.sh --sin-avisos`
+- `ExecStart=/home/reverendo/Desarrollo/deepseek-harness/local-changes/arrancar-web.sh --sin-avisos --permitir-multi`
+- `--permitir-multi` deja arrancar el servicio junto al otro `dsh web` de este
+  puesto (el 3080 de la sesión de escritorio); sin él, el lanzador se niega si
+  detecta ocupado ese puerto.
 
 `0.3.0` exige Node `^24.22.3 || >=26.13.1`; el servicio debe usar Node 24 en su
 `PATH` (por ejemplo `/home/reverendo/.nvm/versions/node/v24.24.0/bin` por
