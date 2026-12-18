@@ -329,7 +329,7 @@ repositorio nuevo que no sea fork— y subir ahí las ramas.
 | --- | --- |
 | `GUIDE.md` | Este documento. |
 | `.gitattributes` | Exime a `patches/*.patch` del chequeo de espacios. |
-| `docs/` | Diseño, plan y guía de uso históricos del cambio de LAN pairing, fuera de los gates de producto. |
+| `docs/` | Guía de uso actual del móvil y diseño/plan históricos del cambio de LAN pairing, fuera de los gates de producto. |
 | `sync-upstream.sh` | Trae upstream, fusiona la rama de trabajo y regenera la serie. |
 | `export-patches.sh` | Regenera `patches/` desde los commits de la rama actual. |
 | `apply-patches.sh` | Aplica `patches/` sobre el commit actual. |
