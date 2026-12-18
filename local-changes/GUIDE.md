@@ -49,18 +49,52 @@ Los cambios incluidos hoy:
 
 ## En otra máquina
 
-La rama por defecto del fork es la de trabajo, así que un clon ya trae el
-cambio:
+Un clon trae la rama por defecto `local/custom` (base anterior). Para el
+despliegue actual de 0.3.0 cambia a la reproducción limpia:
 
 ```sh
 git clone git@github.com:papulo79/deepseek-harness.git
 cd deepseek-harness
+git switch replay/upstream-20261218
 ./local-changes/arrancar-web.sh      # instala dependencias y compila si faltan
 ```
 
 Para ver el código de upstream sin tus cambios: `git checkout master`.
-Para trabajar con la reproducción limpia actual:
-`git switch replay/upstream-20261218`.
+
+## Actualizar un servidor que ya tiene el proyecto
+
+No hace falta volver a descargar el repositorio ni reaplicar parches:
+
+```sh
+cd /ruta/al/deepseek-harness
+git status --short          # debe estar vacío; si no, guarda o commitea cambios
+git fetch origin
+git switch replay/upstream-20261218
+git pull --ff-only origin replay/upstream-20261218
+```
+
+Instala y compila con Node 24 (`pnpm install && pnpm run build`). `~/.dsh` no se
+toca: conserva sesiones, credenciales, cookies y los ajustes existentes. La
+unidad `~/.config/systemd/user/dsh-web.service` está fuera del repositorio, así
+que en ese servidor actualiza su `PATH` a Node 24, mantén sus valores propios de
+`DSH_HOST` y `DSH_PAIRING_HOST` y, si la ruta del checkout cambia, ajusta
+`WorkingDirectory` y `ExecStart`. Si allí también hay otro `dsh web` en el 3080,
+añade `--permitir-multi` a `ExecStart`; si no, déjalo fuera. Si usas la copia
+instalada del lanzador, actualízala con
+`cp local-changes/arrancar-web.sh ~/Desarrollo/deepseek-harness-web/arrancar-web.sh`.
+Después:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart dsh-web.service
+systemctl --user status dsh-web.service
+journalctl --user -u dsh-web.service -b --no-pager | grep 'pairing PIN' | tail -n 1
+curl -sS -o /dev/null -w '%{http_code}\n' https://TU_DOMINIO/
+```
+
+En Configuración, el despliegue debe mostrar `Versión actual: 0.3.0-rc.4`. La
+unidad de ejemplo de este puesto y el resto de detalles del servicio están en
+«Probar el acceso» y en [`docs/usar-en-movil.md`](docs/usar-en-movil.md).
 
 ## Probar el acceso: URL pública, servicio y PIN
 
