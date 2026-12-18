@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { CredentialProvider } from '@deepseek-ai/dsh-credentials'
 import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
 import { BrowserAuth, browserDeviceIdentity } from '../src/browser-auth.ts'
-import type { BrowserLoginLedger, BrowserLoginAdmission } from '../src/browser-auth.ts'
+import type { BrowserLoginLedger, BrowserLoginAdmission, BrowserPairingPolicy } from '../src/browser-auth.ts'
 import type { ConnectionIndexRequest, ConnectionIndexResponse } from '../src/types.ts'
 import { RecordCredentials } from './browser-credentials.ts'
 
@@ -61,13 +61,15 @@ function createAuth(
   store: RecordCredentials,
   maxAgeDays = 30,
   processOwner: object = {},
+  pairing?: BrowserPairingPolicy,
 ): Promise<BrowserAuth> {
-  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays)
+  return BrowserAuth.create(processOwner, credentials(store), maxAgeDays, pairing)
 }
 
 function request(url: string, authority = '127.0.0.1:3080', init?: {
   cookie?: string
   method?: string
+  peerAddress?: string
 }): ConnectionIndexRequest {
   return {
     method: init?.method ?? 'GET',
@@ -76,6 +78,7 @@ function request(url: string, authority = '127.0.0.1:3080', init?: {
       host: authority,
       ...init?.cookie === undefined ? {} : { cookie: init.cookie },
     },
+    ...init?.peerAddress === undefined ? {} : { peerAddress: init.peerAddress },
   }
 }
 
@@ -752,5 +755,82 @@ describe('BrowserAuth', () => {
 
     await expect(createAuth(new RecordCredentials(), Number.MAX_SAFE_INTEGER))
       .rejects.toThrow('host-authentication-token: cookieMaxAgeDays exceeds the safe timestamp range')
+  })
+})
+
+describe('LAN pairing', () => {
+  const authority = '192.168.1.5:3081'
+  const policy: BrowserPairingPolicy = {
+    authorities: ['192.168.1.5'],
+    maxFailedAttempts: 2,
+    lockoutMilliseconds: 5_000,
+    maxTotalFailedAttempts: 4,
+  }
+  const pairingRequest = (method = 'POST', peerAddress = '192.168.1.23') =>
+    request('/pair', authority, { method, peerAddress })
+
+  it('serves the form only on a configured authority and exchanges its PIN', async () => {
+    const auth = await createAuth(new RecordCredentials(), 30, {}, policy)
+    const pin = auth.pairing?.pin
+    expect(pin).toMatch(/^\d{6}$/u)
+
+    const page = response()
+    expect(auth.servePairingPage(request('/', authority, { method: 'GET' }), page.value)).toBe(true)
+    expect(page.state).toMatchObject({
+      status: 200,
+      headers: { 'cache-control': 'no-store', 'content-type': 'text/html; charset=utf-8' },
+    })
+    expect(page.state.body).toContain('<form method="post" action="./pair">')
+    expect(page.state.body).not.toContain(pin)
+    expect(auth.servePairingPage(request('/', 'other.example:3081'), response().value)).toBe(false)
+    expect(auth.servePairingPage(pairingRequest('POST'), response().value)).toBe(false)
+
+    const wrong = response()
+    expect(auth.authorizePairing(pairingRequest(), pin === '000000' ? '111111' : '000000', wrong.value)).toBe(false)
+    expect(wrong.state.status).toBe(401)
+
+    const missingPeer = response()
+    expect(auth.authorizePairing(request('/pair', authority, { method: 'POST' }), pin!, missingPeer.value)).toBe(false)
+    expect(missingPeer.state.status).toBe(401)
+
+    const paired = response()
+    expect(auth.authorizePairing(pairingRequest(), pin!, paired.value)).toBe(false)
+    expect(paired.state.status).toBe(303)
+    expect(paired.state.headers?.location).toBe('./')
+    const cookie = setCookies(paired.state)[0]?.split(';', 1)[0]
+    expect(cookie).toMatch(/^dsh-auth-/u)
+    expect(auth.authenticateBrowser(request('/', authority, { cookie: cookie! }), false)).toBeDefined()
+  })
+
+  it('locks one peer out and bounds every peer with the process budget', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-18T00:00:00.000Z'))
+    const auth = await createAuth(new RecordCredentials(), 30, {}, policy)
+    const pin = auth.pairing!.pin
+    const wrongPin = pin === '000000' ? '111111' : '000000'
+
+    for (let attempt = 0; attempt < policy.maxFailedAttempts; attempt++) {
+      const reply = response()
+      expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), wrongPin, reply.value)).toBe(false)
+      expect(reply.state.status).toBe(401)
+    }
+    const locked = response()
+    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), pin, locked.value)).toBe(false)
+    expect(locked.state.status).toBe(429)
+
+    vi.advanceTimersByTime(policy.lockoutMilliseconds)
+    const unlocked = response()
+    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.23'), pin, unlocked.value)).toBe(false)
+    expect(unlocked.state.status).toBe(303)
+
+    for (let attempt = 0; attempt < policy.maxTotalFailedAttempts - policy.maxFailedAttempts; attempt++) {
+      const reply = response()
+      expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.24'), wrongPin, reply.value)).toBe(false)
+      expect(reply.state.status).toBe(401)
+    }
+    expect(auth.pairingBudgetExhausted).toBe(true)
+    const exhausted = response()
+    expect(auth.authorizePairing(pairingRequest('POST', '192.168.1.25'), pin, exhausted.value)).toBe(false)
+    expect(exhausted.state.status).toBe(429)
   })
 })

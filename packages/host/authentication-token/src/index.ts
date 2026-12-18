@@ -1,4 +1,5 @@
 /** Default token authentication, HTTP exchanges, and entry URL contribution. */
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-credentials'
@@ -7,7 +8,7 @@ import type { LogoutFailure, LogoutMode } from '@deepseek-ai/dsh-device-hub/type
 import { CONNECT_PATH } from '@deepseek-ai/dsh-client-connection'
 import type { ConnectionTrustRequest, PeerScope } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { BrowserAuth, browserDeviceIdentity } from './browser-auth.ts'
+import { BrowserAuth, browserDeviceIdentity, type BrowserPairingPolicy } from './browser-auth.ts'
 import { TokenLogins } from './login-management.ts'
 import { TokenLoginPeers } from './login-peers.ts'
 import { openLoginStore } from './login-store.ts'
@@ -16,6 +17,62 @@ import { openLoginStore } from './login-store.ts'
 export const name = 'host-authentication-token'
 /** Services owning request admission and the persistent signing key. */
 export const inject = ['connection', 'connection.authentication', 'credentials']
+
+/** Exact webserver route owning LAN pairing form submissions. */
+const PAIRING_PATH = '/pair'
+
+/** Maximum accepted pairing form body; the form carries one six-digit field. */
+const MAX_PAIRING_BODY_BYTES = 1024
+
+/** Media type the pairing form submits; any other type is refused before the body is read. */
+const PAIRING_MEDIA_TYPE = 'application/x-www-form-urlencoded'
+
+/** Failed PIN submissions from one peer address before that address is locked out. */
+const DEFAULT_MAX_PAIRING_ATTEMPTS = 5
+
+/** Milliseconds one locked peer address stays rejected. */
+const DEFAULT_PAIRING_LOCKOUT_MILLISECONDS = 300_000
+
+/** Failed PIN submissions from every peer together before pairing stops until restart. */
+const DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS = 50
+
+/**
+ * LAN pairing policy: browsers arriving on these authorities receive the PIN
+ * form instead of the ordinary unauthenticated response. An empty authority
+ * list disables both the form and the pairing route.
+ */
+export interface TokenPairingConfig {
+  /** Authorities whose unauthenticated browsers receive the pairing page. @default [] */
+  authorities: string[]
+  /** Failed submissions from one peer address before lockout. @default 5 */
+  maxFailedAttempts?: number
+  /** Milliseconds one locked peer address stays rejected. @default 300000 */
+  lockoutMilliseconds?: number
+  /**
+   * Failed submissions from every peer together before pairing stops until the
+   * process restarts. Bounds what a set of source addresses can spend between
+   * them, which a per-peer lockout alone cannot. @default 50
+   */
+  maxTotalFailedAttempts?: number
+}
+
+const TokenPairingConfigSchema: z<TokenPairingConfig> = z.object({
+  authorities: z.array(String).default([]),
+  maxFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_ATTEMPTS),
+  lockoutMilliseconds: z.natural().min(1).default(DEFAULT_PAIRING_LOCKOUT_MILLISECONDS),
+  maxTotalFailedAttempts: z.natural().min(1).default(DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS),
+})
+
+/** Resolve a loaded pairing config into the policy BrowserAuth enforces. */
+function resolvePairing(config: TokenPairingConfig | undefined): BrowserPairingPolicy | undefined {
+  if (config === undefined || config.authorities.length === 0) return undefined
+  return {
+    authorities: config.authorities,
+    maxFailedAttempts: config.maxFailedAttempts ?? DEFAULT_MAX_PAIRING_ATTEMPTS,
+    lockoutMilliseconds: config.lockoutMilliseconds ?? DEFAULT_PAIRING_LOCKOUT_MILLISECONDS,
+    maxTotalFailedAttempts: config.maxTotalFailedAttempts ?? DEFAULT_MAX_PAIRING_TOTAL_ATTEMPTS,
+  }
+}
 
 /** Default browser and API cookie lifetime. */
 export interface Config {
@@ -27,9 +84,11 @@ export interface Config {
   logoutRealm?: string
   /** Time to wait for graceful mux closure after Token commits a device revocation. */
   logoutCloseTimeoutMs?: number
+  /** LAN pairing: unauthenticated browsers on these authorities receive the PIN form. */
+  pairing?: TokenPairingConfig
 }
 
-type ResolvedConfig = Config & Required<Pick<Config, 'browserLogout' | 'logoutCloseTimeoutMs'>>
+type ResolvedConfig = Config & Required<Pick<Config, 'browserLogout' | 'logoutCloseTimeoutMs' | 'pairing'>>
 
 /** Validate Cookie lifetime, logout policy and transport deadlines. */
 export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
@@ -37,6 +96,7 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
   browserLogout: z.union(['none', 'revoke']).default('revoke'),
   logoutRealm: z.string().min(1),
   logoutCloseTimeoutMs: z.natural().min(1).max(2_147_483_647).default(3000),
+  pairing: TokenPairingConfigSchema.default({ authorities: [] }),
 })
 
 /**
@@ -46,7 +106,8 @@ export const Config: z<Partial<Config>, ResolvedConfig> = z.object({
  */
 export async function apply(ctx: Context, config: Config): Promise<void> {
   const resolved = Config(config)
-  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, resolved.cookieMaxAgeDays)
+  const pairing = resolvePairing(resolved.pairing)
+  const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, resolved.cookieMaxAgeDays, pairing)
   const apiPeers = new Map<PeerScope['id'], PeerScope>()
   const peers = new TokenLoginPeers(ctx, resolved.logoutCloseTimeoutMs)
   const directory = (): string => {
@@ -86,6 +147,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     },
   })
   ctx.inject(['webServer'], (webCtx) => {
+    if (pairing !== undefined) {
+      for (const authority of pairing.authorities) {
+        const admission = ctx.connection.admit({ headers: { host: authority }, method: 'GET', url: '/' })
+        if ('rejection' in admission && admission.rejection === 403) {
+          throw new Error(
+            `host-authentication-token: pairing authority ${JSON.stringify(authority)} must also appear in Connection trustedHosts`,
+          )
+        }
+      }
+    }
     let active = true
     const sockets = new Map<PeerScope, () => Promise<void>>()
     webCtx.effect(() => async () => {
@@ -97,11 +168,17 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
       const facts: ConnectionTrustRequest = request
       if (facts.socket?.destroyed || response.destroyed || facts.signal?.aborted) return
       const url = new URL(request.url ?? '/', 'http://dsh.invalid')
+      const secure = webCtx.webServer.protocol === 'https:'
+      if (pairing !== undefined && request.method === 'GET' && url.pathname === '/'
+        && !url.searchParams.has('token') && !url.searchParams.has('login')) {
+        const admission = ctx.connection.admit(facts)
+        if ('rejection' in admission && admission.rejection === 401
+          && auth.servePairingPage(request, response, secure)) return
+      }
       if (url.pathname !== '/' || !url.searchParams.has('token')) {
         await next()
         return
       }
-      const secure = webCtx.webServer.protocol === 'https:'
       await auth.authorizeIndex(request, response, secure)
     })
     webCtx.effect(() => webCtx.webServer.register({
@@ -122,6 +199,28 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         })
       },
     }), 'host-authentication-token: API connect')
+    if (pairing !== undefined) {
+      let exhaustedReported = false
+      webCtx.effect(() => webCtx.webServer.register({
+        kind: 'exact', path: PAIRING_PATH, auth: 'anonymous',
+        handler(request, response) {
+          if (!active) {
+            response.writeHead(401)
+            response.end('unauthorized')
+            return
+          }
+          if (!exhaustedReported && auth.pairingBudgetExhausted) {
+            exhaustedReported = true
+            webCtx.logger.warn(
+              'host-authentication-token: LAN pairing stopped for this process; restart dsh web to mint a new PIN',
+            )
+          }
+          return handlePairingSubmission(
+            auth, request, response, webCtx.webServer.protocol === 'https:',
+          )
+        },
+      }), 'host-authentication-token: LAN pairing')
+    }
     webCtx.on('webserver/upgrade', (request, socket, _head, peer, next) =>
       peers.upgrade(socket, peer, () => auth.authenticateBrowser(request, webCtx.webServer.protocol === 'https:'), next))
     webCtx.on('webserver/upgrade', async (request, socket, _head, admittedPeer, next) => {
@@ -198,6 +297,81 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     })
   })
   ctx.on('webserver/entry-url', (baseUrl, entries) => {
-    entries.push({ label: 'dsh web', url: auth.authenticatedUrl(baseUrl), open: true })
+    const info = auth.pairing
+    entries.push({
+      label: 'dsh web',
+      url: auth.authenticatedUrl(baseUrl),
+      open: true,
+      ...info === undefined ? {} : { note: `pairing PIN: ${info.pin}` },
+    })
   })
+}
+
+/**
+ * Serve one `/pair` submission: method, media type, body-size limits, form
+ * parse, then the PIN exchange. The route's anonymous admission applies
+ * Connection's Host/Origin fence before this handler runs.
+ * @param auth - pairing owner that verifies the PIN and issues the cookie.
+ * @param request - pairing request.
+ * @param response - response this handler owns for every outcome.
+ * @param secure - whether the receiving listener serves TLS.
+ */
+async function handlePairingSubmission(
+  auth: BrowserAuth,
+  request: IncomingMessage,
+  response: ServerResponse,
+  secure: boolean,
+): Promise<void> {
+  if (request.method !== 'POST') {
+    response.writeHead(405, { 'cache-control': 'no-store' })
+    response.end()
+    return
+  }
+  const mediaType = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase()
+  if (mediaType !== PAIRING_MEDIA_TYPE) {
+    response.writeHead(415, { 'cache-control': 'no-store' })
+    response.end()
+    return
+  }
+  const body = await readPairingBody(request)
+  if (body === undefined) {
+    response.writeHead(413, { 'cache-control': 'no-store', 'connection': 'close' })
+    response.end()
+    request.destroy()
+    return
+  }
+  const form = new URLSearchParams(body)
+  const pin = form.get('pin')
+  if (pin === null || form.getAll('pin').length !== 1) {
+    response.writeHead(400, { 'cache-control': 'no-store' })
+    response.end()
+    return
+  }
+  await auth.authorizePairing({
+    method: request.method,
+    url: request.url,
+    headers: request.headers,
+    peerAddress: request.socket.remoteAddress ?? undefined,
+  }, pin, response, secure)
+}
+
+/**
+ * Buffer one pairing body up to the cap.
+ * @param request - incoming pairing request.
+ * @returns body text, or undefined when it exceeds the cap.
+ */
+async function readPairingBody(request: IncomingMessage): Promise<string | undefined> {
+  const declaredLength = request.headers['content-length']
+  if (declaredLength !== undefined && Number(declaredLength) > MAX_PAIRING_BODY_BYTES) {
+    return undefined
+  }
+  const chunks: Buffer[] = []
+  let received = 0
+  for await (const chunk of request) {
+    const buffer = chunk as Buffer
+    received += buffer.byteLength
+    if (received > MAX_PAIRING_BODY_BYTES) return undefined
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks).toString('utf8')
 }

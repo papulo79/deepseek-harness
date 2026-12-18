@@ -7,6 +7,7 @@
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -18,7 +19,7 @@ import * as Connection from '@deepseek-ai/dsh-client-connection'
 import * as Token from '@deepseek-ai/dsh-host-authentication-token'
 import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
-import HttpServer from '@deepseek-ai/dsh-host-webserver'
+import HttpServer, { type WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 import * as FrontendStatic from '../src/index.ts'
 
 const heldIndex = vi.hoisted(() => ({
@@ -54,7 +55,9 @@ afterEach(async () => {
 })
 
 /** Write a dist fixture and the authenticated Web rows, then boot them through the real Loader. */
-async function loadComposition(): Promise<Context> {
+async function loadComposition(options?: {
+  pairingAuthorities?: string[]
+}): Promise<Context> {
   root = await mkdtemp(join(tmpdir(), 'dsh-frontend-static-'))
   const dist = join(root, 'dist')
   await mkdir(dist)
@@ -67,6 +70,8 @@ async function loadComposition(): Promise<Context> {
   await writeFile(join(dist, 'icon-192.png'), 'PNG')
   await mkdir(join(dist, 'empty'))
   const configPath = join(root, 'cordis.yml')
+  const pairingAuthorities = options?.pairingAuthorities ?? []
+  const pairingList = pairingAuthorities.map(entry => `'${entry}'`).join(', ')
   await writeFile(configPath, [
     "- name: '@deepseek-ai/dsh-credentials-local'",
     '  config:',
@@ -77,7 +82,16 @@ async function loadComposition(): Promise<Context> {
     "    host: '127.0.0.1'",
     '    port: 0',
     "- name: '@deepseek-ai/dsh-client-connection'",
+    ...pairingAuthorities.length === 0 ? [] : [
+      '  config:',
+      `    trustedHosts: [${pairingList}]`,
+    ],
     "- name: '@deepseek-ai/dsh-host-authentication-token'",
+    ...pairingAuthorities.length === 0 ? [] : [
+      '  config:',
+      '    pairing:',
+      `      authorities: [${pairingList}]`,
+    ],
     '- id: frontend',
     "  name: '@deepseek-ai/dsh-host-frontend-static'",
     '  config:',
@@ -124,6 +138,49 @@ async function request(
     type: response.headers.get('content-type'),
     body: await response.text(),
   }
+}
+
+/**
+ * One request through raw node:http, because a phone sends a Host naming a LAN
+ * authority and the browser Fetch API owns that header.
+ */
+function lanRequest(
+  port: number,
+  method: string,
+  path: string,
+  options?: { authority?: string; cookie?: string; body?: string },
+): Promise<{ status: number; type: string | null; body: string; setCookie: string | null }> {
+  const body = options?.body
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path,
+      method,
+      headers: {
+        host: options?.authority ?? `192.168.1.5:${String(port)}`,
+        ...body === undefined ? {} : {
+          'content-type': 'application/x-www-form-urlencoded',
+          'content-length': String(Buffer.byteLength(body)),
+        },
+        ...options?.cookie === undefined ? {} : { cookie: options.cookie },
+      },
+    }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer) => chunks.push(chunk))
+      response.on('end', () => {
+        resolve({
+          status: response.statusCode ?? 0,
+          type: response.headers['content-type'] ?? null,
+          body: Buffer.concat(chunks).toString('utf8'),
+          setCookie: response.headers['set-cookie']?.[0] ?? null,
+        })
+      })
+    })
+    request.on('error', reject)
+    if (body !== undefined) request.write(body)
+    request.end()
+  })
 }
 
 describe('real Loader composition', () => {
@@ -318,6 +375,37 @@ describe('real Loader composition', () => {
       expect(await request(loaded.webServer.port, path, { method: 'HEAD' })).toMatchObject({ status: 503, body: '' })
     }
     expect(rendered).not.toHaveBeenCalled()
+  })
+
+  it('serves the LAN pairing page and exchanges its PIN for the session cookie', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition({ pairingAuthorities: ['192.168.1.5'] })
+    const port = loaded.webServer.port
+    if (port === undefined) throw new Error('webserver did not bind a port')
+    const entries: WebEntryUrl[] = []
+    loaded.emit(loaded.webServer, 'webserver/entry-url', `http://192.168.1.5:${String(port)}/`, entries)
+    const note = entries.find(entry => entry.note !== undefined)?.note
+    const pin = note?.slice('pairing PIN: '.length)
+    expect(pin).toMatch(/^\d{6}$/u)
+    const wrong = pin === '000000' ? '111111' : '000000'
+    const authority = `192.168.1.5:${String(port)}`
+
+    const page = await lanRequest(port, 'GET', '/', { authority })
+    expect(page).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
+    expect(page.body).toContain('<form method="post" action="./pair">')
+    expect(page.body).not.toContain(pin)
+    expect((await lanRequest(port, 'GET', '/', { authority: 'other.example' })).status).toBe(403)
+    expect((await lanRequest(port, 'POST', '/pair', { authority, body: `pin=${wrong}` })).status).toBe(401)
+
+    const paired = await lanRequest(port, 'POST', '/pair', {
+      authority,
+      body: new URLSearchParams({ pin: pin! }).toString(),
+    })
+    expect(paired.status).toBe(303)
+    expect(paired.setCookie).not.toBeNull()
+    const cookie = paired.setCookie!.split(';', 1)[0]!
+    const shell = await lanRequest(port, 'GET', '/', { authority, cookie })
+    expect(shell).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
+    expect(shell.body).toContain('shell')
   })
 
   it.each(['request', 'peer'] as const)('does not inject an index after its %s ends during file reading', { timeout: 60_000 }, async (ended) => {

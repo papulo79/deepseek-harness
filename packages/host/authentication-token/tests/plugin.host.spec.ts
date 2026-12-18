@@ -7,13 +7,18 @@ import { once } from 'node:events'
 import { PassThrough } from 'node:stream'
 import type { WebEntryUrl, WebRoute, WebServer } from '@deepseek-ai/dsh-host-webserver'
 import * as Token from '../src/index.ts'
+import type { Config as TokenConfig } from '../src/index.ts'
 import { RecordCredentials } from './browser-credentials.ts'
 import { BrowserAuth } from '../src/browser-auth.ts'
 
 const roots: Context[] = []
 afterEach(async () => { for (const ctx of roots.splice(0)) await ctx.fiber.dispose() })
 
-async function mounted(secure = false, before?: (ctx: Context) => void) {
+async function mounted(
+  secure = false,
+  before?: (ctx: Context) => void,
+  options?: { config?: Partial<TokenConfig>; admit?: HostConnectionHandle['admit'] },
+) {
   const ctx = new Context(); roots.push(ctx)
   const providers: AuthenticationProvider[] = []
   const routes: WebRoute[] = []
@@ -38,7 +43,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
     },
     fetch: { register() { throw new Error('Fetch routes are outside this fixture') } },
     createSharedFetchHandler() { throw new Error('Fetch dispatch is outside this fixture') },
-    admit() { throw new Error('Combined admission is outside this fixture') },
+    admit: options?.admit ?? (() => { throw new Error('Combined admission is outside this fixture') }),
     createPeer,
   }
   ctx.provide('credentials', new RecordCredentials())
@@ -55,7 +60,7 @@ async function mounted(secure = false, before?: (ctx: Context) => void) {
         providers.push(provider)
         return () => { providers.splice(providers.indexOf(provider), 1) }
       })
-      await Token.apply(scope, { cookieMaxAgeDays: 30 })
+      await Token.apply(scope, { cookieMaxAgeDays: 30, ...options?.config })
     },
   })
   await fiber.await()
@@ -73,6 +78,18 @@ function response() {
 }
 function request(url: string, method = 'GET'): IncomingMessage {
   return { url, method, headers: { host: 'localhost:3080' }, socket: { destroyed: false } } as IncomingMessage
+}
+function pairRequest(body: string, host: string, peerAddress = '192.168.1.23'): IncomingMessage {
+  return {
+    url: '/pair', method: 'POST',
+    headers: {
+      host,
+      'content-type': 'application/x-www-form-urlencoded',
+      'content-length': String(Buffer.byteLength(body)),
+    },
+    socket: { destroyed: false, remoteAddress: peerAddress },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(body) },
+  } as IncomingMessage
 }
 
 it('keeps login URL construction internal and registers only the standard plugin exports', async () => {
@@ -228,4 +245,52 @@ it('contributes its complete login URL only while the provider is mounted', asyn
   const after: WebEntryUrl[] = []
   ctx.emit('webserver/entry-url', 'https://public.test/ui/', after)
   expect(after).toEqual([])
+})
+
+it('serves the pairing form and exchanges its PIN on configured authorities', async () => {
+  const authority = 'pairing.test'
+  const admit = vi.fn<HostConnectionHandle['admit']>((request) => {
+    const host = request.headers instanceof Headers
+      ? request.headers.get('host')
+      : request.headers.host
+    return host === authority ? { rejection: 401 } : { rejection: 403 }
+  })
+  const { ctx, routes } = await mounted(false, undefined, {
+    config: { pairing: { authorities: [authority] } },
+    admit,
+  })
+  const entries: WebEntryUrl[] = []
+  ctx.emit('webserver/entry-url', 'http://localhost:3080/', entries)
+  expect(entries).toHaveLength(1)
+  const note = entries[0]!.note
+  expect(note).toMatch(/^pairing PIN: \d{6}$/u)
+  const pin = note!.slice('pairing PIN: '.length)
+
+  const pageRequest = request('/')
+  pageRequest.headers.host = authority
+  const page = response()
+  const next = vi.fn(async () => {})
+  await ctx.waterfall('webserver/request', pageRequest, page.res, next)
+  expect(page.state.status).toBe(200)
+  expect(page.state.body).toContain('<form method="post" action="./pair">')
+  expect(next).not.toHaveBeenCalled()
+
+  const other = response()
+  const otherNext = vi.fn(async () => {})
+  await ctx.waterfall('webserver/request', request('/'), other.res, otherNext)
+  expect(otherNext).toHaveBeenCalledOnce()
+
+  const route = routes.find(candidate => candidate.path === '/pair')
+  if (route === undefined) throw new Error('pairing route was not registered')
+  expect(route.auth).toBe('anonymous')
+  const reply = response()
+  await route.handler(pairRequest(`pin=${pin}`, authority), reply.res)
+  expect(reply.state.status).toBe(303)
+  expect(reply.state.headers?.['set-cookie']).toBeDefined()
+
+  const accepted = response()
+  const badMethod = request('/pair', 'GET')
+  badMethod.headers.host = authority
+  await route.handler(badMethod, accepted.res)
+  expect(accepted.state.status).toBe(405)
 })

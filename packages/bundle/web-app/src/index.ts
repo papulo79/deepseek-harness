@@ -231,7 +231,9 @@ export function apply(ctx: Context, config: Config): void {
       ctx.emit(ctx.webServer, 'webserver/entry-url', appRootUrl(), entries)
       ANNOUNCED_ROOTS.add(ctx[Context.root])
       if (config.printUrl) {
-        for (const entry of entries) console.log(`${entry.label}: ${entry.url}`)
+        for (const entry of entries) {
+          console.log(`${entry.label}: ${entry.url}${entry.note === undefined ? '' : ` (${entry.note})`}`)
+        }
       }
       const entry = entries.find(entry => entry.open)
       if (handoffBrowser && entry !== undefined) {

@@ -5,6 +5,8 @@ import type { ConnectionTrustRequest } from '@deepseek-ai/dsh-client-connection'
 export interface ConnectionIndexRequest extends ConnectionTrustRequest {
   readonly method?: string | undefined
   readonly url?: string | undefined
+  /** TCP peer address used to throttle pairing attempts; absent on synthesized requests. */
+  readonly peerAddress?: string | undefined
 }
 
 /** Response operations used by the token implementation; an array header value writes one header line per element. */

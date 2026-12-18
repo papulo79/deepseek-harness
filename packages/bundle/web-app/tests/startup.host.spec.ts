@@ -218,13 +218,13 @@ it('prints all contributed entries and opens only the first eligible entry', asy
     entries.push({ label: 'dsh remote', url: 'https://remote.test/invite', open: false })
   })
   ctx.on('webserver/entry-url', (_base, entries) => {
-    entries.push({ label: 'dsh web', url: 'https://web.test/?token=first', open: true })
+    entries.push({ label: 'dsh web', url: 'https://web.test/?token=first', open: true, note: 'pairing PIN: 123456' })
     entries.push({ label: 'dsh other', url: 'https://other.test/', open: true })
   })
   publishStartup(ctx, { printUrl: true, openBrowser: true }, baseUrl)
   expect(log.mock.calls.map(call => String(call[0]))).toEqual([
     'dsh remote: https://remote.test/invite',
-    'dsh web: https://web.test/?token=first',
+    'dsh web: https://web.test/?token=first (pairing PIN: 123456)',
     'dsh other: https://other.test/',
     'dsh web: opening the default browser; pass --no-open to disable',
   ])

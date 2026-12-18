@@ -32,6 +32,8 @@ export interface WebEntryUrl {
   readonly url: string
   /** Whether this entry is eligible for the application's automatic browser handoff. */
   readonly open: boolean
+  /** Optional non-secret detail printed after the URL in parentheses, such as a pairing PIN. */
+  readonly note?: string
 }
 
 declare module '@deepseek-ai/cordis' {

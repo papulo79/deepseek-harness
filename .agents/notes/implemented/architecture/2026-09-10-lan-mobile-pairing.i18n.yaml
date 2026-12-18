@@ -1,0 +1,22 @@
+# Bilingual-pair consistency record for 2026-09-10-lan-mobile-pairing.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-09-10-lan-mobile-pairing.md
+/agent-note-lan-mobile-pairing-for-the-web-gui:
+  en: 83ac2426fa8201c4
+  zh: d9ad25c70f63a780
+/agent-note-lan-mobile-pairing-for-the-web-gui/problem:
+  en: 18c3683c7ea7d478
+  zh: 4789d79d2696374b
+/agent-note-lan-mobile-pairing-for-the-web-gui/decision:
+  en: e1f5299268bb7eef
+  zh: 39137df2611075ac
+/agent-note-lan-mobile-pairing-for-the-web-gui/verification:
+  en: a591b29f09f540f5
+  zh: 4f6c8704e60daa27
+/agent-note-lan-mobile-pairing-for-the-web-gui/alternatives-considered:
+  en: 0852ba3caab14bda
+  zh: 68c78a66bdc32d1a
+/agent-note-lan-mobile-pairing-for-the-web-gui/consequences:
+  en: 27c5e3b0e6d89ea5
+  zh: a4623ee3c5a924d2

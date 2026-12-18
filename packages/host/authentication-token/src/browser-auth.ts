@@ -1,6 +1,6 @@
 /** Browser-session authentication for the Host Connection carrier. */
 
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { BROWSER_DEVICE_HINTS, readBrowserDeviceDetails } from '@deepseek-ai/dsh-device-hub/identity'
 import type { BrowserDeviceKind, DeviceId, DeviceLogin } from '@deepseek-ai/dsh-device-hub/types'
 import type { PeerId } from '@deepseek-ai/dsh-typert-protocol'
@@ -33,6 +33,34 @@ const BROWSER_NONCE_BYTES = 16
 const STORED_SECRET_VERSION = 1
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]*$/
 const PROCESS_LAUNCH_TOKENS = new WeakMap<object, string>()
+const PROCESS_PAIRING_PINS = new WeakMap<object, string>()
+const PROCESS_PAIRING_BUDGETS = new WeakMap<object, { failures: number }>()
+const PAIRING_PIN_DIGITS = 6
+const PAIRING_PIN_LIMIT = 10 ** PAIRING_PIN_DIGITS
+
+/** Resolved LAN pairing policy; each field carries its effective value. */
+export interface BrowserPairingPolicy {
+  /** Authorities whose unauthenticated browsers receive the pairing page. */
+  readonly authorities: readonly string[]
+  /** Failed submissions from one peer address before that address is locked out. */
+  readonly maxFailedAttempts: number
+  /** Milliseconds one locked peer address stays rejected. */
+  readonly lockoutMilliseconds: number
+  /** Failed submissions from every peer together before pairing stops until the process exits. */
+  readonly maxTotalFailedAttempts: number
+}
+
+/** Process-local LAN pairing facts the Web runtime announces. */
+export interface BrowserPairing {
+  /** Six digits accepted by the pairing route until this process stops. */
+  readonly pin: string
+}
+
+interface PairingAttempts {
+  failures: number
+  /** Absolute lock expiry in milliseconds; zero while the peer is not locked. */
+  lockedUntil: number
+}
 
 interface StoredSecretPayload {
   readonly version: typeof STORED_SECRET_VERSION
@@ -119,6 +147,32 @@ function processLaunchToken(owner: object): string {
   return created
 }
 
+/**
+ * The process's pairing PIN. Keyed by the root application context so a
+ * Token hot reload keeps the PIN the operator already read, while a new
+ * process mints a different one.
+ */
+function processPairingPin(owner: object): string {
+  const existing = PROCESS_PAIRING_PINS.get(owner)
+  if (existing !== undefined) return existing
+  const created = randomInt(0, PAIRING_PIN_LIMIT).toString().padStart(PAIRING_PIN_DIGITS, '0')
+  PROCESS_PAIRING_PINS.set(owner, created)
+  return created
+}
+
+/**
+ * The process's spent pairing guesses. Keyed like the PIN so a Token hot
+ * reload cannot hand an attacker a fresh budget for a PIN the operator already
+ * read; the count survives until the process exits.
+ */
+function processPairingBudget(owner: object): { failures: number } {
+  const existing = PROCESS_PAIRING_BUDGETS.get(owner)
+  if (existing !== undefined) return existing
+  const created = { failures: 0 }
+  PROCESS_PAIRING_BUDGETS.set(owner, created)
+  return created
+}
+
 function header(
   headers: ConnectionTrustRequest['headers'],
   name: string,
@@ -127,6 +181,82 @@ function header(
   const value = headers[name]
   return typeof value === 'string' ? value : undefined
 }
+
+/**
+ * Normalized URL of a bare authority under the listener scheme.
+ * @param authority - `host` or `host:port` text.
+ * @param protocol - listener protocol controlling default-port normalization.
+ * @returns parsed authority, or undefined when unparsable.
+ */
+function parseAuthority(authority: string, protocol: 'http:' | 'https:'): URL | undefined {
+  try {
+    return new URL(`${protocol}//${authority}`)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Canonical configured authority text, preserving an explicit default port.
+ * @param entry - configured authority text.
+ * @param entryUrl - parsed configured authority.
+ * @returns canonical text used for comparison.
+ */
+function canonicalAuthority(entry: string, entryUrl: URL): string {
+  const port = entryUrl.port !== ''
+    ? entryUrl.port
+    : new URL(`${entryUrl.protocol === 'http:' ? 'https:' : 'http:'}//${entry}`).port
+  return port === '' ? entryUrl.hostname : `${entryUrl.hostname}:${port}`
+}
+
+/**
+ * Whether a request authority matches one configured authority, with the
+ * same port rules the Connection Host/Origin fence uses.
+ * @param authority - request `Host` value.
+ * @param configured - pairing authorities.
+ * @param protocol - listener protocol.
+ * @returns true when the authority matches a configured entry.
+ */
+function isConfiguredAuthority(
+  authority: string,
+  configured: readonly string[],
+  protocol: 'http:' | 'https:',
+): boolean {
+  const authorityUrl = parseAuthority(authority, protocol)
+  if (authorityUrl === undefined) return false
+  return configured.some((entry) => {
+    const entryUrl = parseAuthority(entry, protocol)
+    if (entryUrl === undefined) return false
+    return canonicalAuthority(entry, entryUrl) === entryUrl.hostname
+      ? entryUrl.hostname === authorityUrl.hostname
+      : entryUrl.host === authorityUrl.host
+  })
+}
+
+/**
+ * The LAN pairing form. It carries no PIN and no token: the operator reads the
+ * PIN from the host's console and types it here.
+ */
+const PAIRING_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dsh web pairing</title>
+</head>
+<body>
+<main>
+<h1>Pair this device</h1>
+<p>Enter the six-digit PIN printed by dsh web on the host computer.</p>
+<form method="post" action="./pair">
+<label for="pin">PIN</label>
+<input id="pin" name="pin" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required>
+<button type="submit">Pair</button>
+</form>
+</main>
+</body>
+</html>
+`
 
 /**
  * Build the directory entry when a verified browser login is admitted.
@@ -332,6 +462,12 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
 export class BrowserAuth {
   private readonly launchToken: string
   private readonly maxAgeMilliseconds: number
+  private readonly pairingState: {
+    policy: BrowserPairingPolicy
+    pin: string
+    budget: { failures: number }
+  } | undefined
+  private readonly pairingAttempts = new Map<string, PairingAttempts>()
 
   private ledger?: BrowserLoginLedger
 
@@ -339,6 +475,7 @@ export class BrowserAuth {
     processOwner: object,
     private readonly secret: Buffer,
     maxAgeDays: number,
+    policy: BrowserPairingPolicy | undefined,
   ) {
     this.launchToken = processLaunchToken(processOwner)
     this.maxAgeMilliseconds = maxAgeDays * DAY_MILLISECONDS
@@ -346,6 +483,9 @@ export class BrowserAuth {
       || !Number.isSafeInteger(Date.now() + this.maxAgeMilliseconds)) {
       throw new Error('host-authentication-token: cookieMaxAgeDays exceeds the safe timestamp range')
     }
+    this.pairingState = policy === undefined
+      ? undefined
+      : { policy, pin: processPairingPin(processOwner), budget: processPairingBudget(processOwner) }
   }
 
   /**
@@ -354,14 +494,32 @@ export class BrowserAuth {
    * @param processOwner - root application context retaining one token across Token plugin reloads.
    * @param credentials - persistent credential provider for the Web profile.
    * @param maxAgeDays - positive absolute browser-cookie lifetime in days.
+   * @param pairing - resolved LAN pairing policy; omitted when no pairing authority is configured.
    * @returns initialized authentication owner with the process owner's launch token.
    */
   static async create(
     processOwner: object,
     credentials: CredentialProvider,
     maxAgeDays: number,
+    pairing?: BrowserPairingPolicy,
   ): Promise<BrowserAuth> {
-    return new BrowserAuth(processOwner, await initializeSecret(credentials), maxAgeDays)
+    const policy = pairing === undefined || pairing.authorities.length === 0 ? undefined : pairing
+    return new BrowserAuth(processOwner, await initializeSecret(credentials), maxAgeDays, policy)
+  }
+
+  /** Process-local LAN pairing facts, or undefined when no pairing authority is configured. */
+  get pairing(): BrowserPairing | undefined {
+    return this.pairingState === undefined ? undefined : { pin: this.pairingState.pin }
+  }
+
+  /**
+   * Whether the process-wide pairing budget is spent, so every further
+   * submission answers 429 until the process restarts.
+   * @returns true when no further PIN submissions can succeed in this process.
+   */
+  get pairingBudgetExhausted(): boolean {
+    const pairing = this.pairingState
+    return pairing !== undefined && pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts
   }
 
   /**
@@ -427,6 +585,83 @@ export class BrowserAuth {
       return false
     }
     this.writeUnauthorized(req, res)
+    return false
+  }
+
+  /**
+   * Write the minimal LAN pairing form for an unauthenticated request on a
+   * configured pairing authority.
+   * @param req - request carrying the Host header and method.
+   * @param res - response owned when this method returns false.
+   * @param secure - whether the receiving listener serves TLS.
+   * @returns true when this method wrote the pairing page.
+   */
+  servePairingPage(
+    req: ConnectionIndexRequest,
+    res: ConnectionIndexResponse,
+    secure = false,
+  ): boolean {
+    if (req.method !== 'GET' || !this.isPairingAuthority(req, secure)) return false
+    this.writePairingPage(res)
+    return true
+  }
+
+  /**
+   * Exchange one submitted LAN pairing PIN for the browser-session cookie. A
+   * peer address locked by earlier failures receives 429 without a PIN check;
+   * a wrong PIN extends that peer's failure streak; the correct PIN clears the
+   * streak and mints the same authority-bound cookie as the token exchange.
+   * A process-wide budget bounds the guesses every peer together may spend, so
+   * a fresh source address resets the streak but not the budget: once it is
+   * spent, the correct PIN is refused too and only a process restart reopens
+   * pairing. The caller MUST apply Connection's Host/Origin trust fence first:
+   * this method admits any authority the policy names, and the fence is what
+   * stops a cross-site page from spending a peer's attempt budget. The
+   * registered `/pair` route is the only caller.
+   * @param req - pairing request facts including the TCP peer address.
+   * @param pin - submitted six-digit PIN.
+   * @param res - response this exchange owns for every outcome.
+   * @param secure - whether the receiving listener serves TLS.
+   * @returns false, or the pending logout check for an exchanged PIN.
+   */
+  authorizePairing(
+    req: ConnectionIndexRequest,
+    pin: string,
+    res: ConnectionIndexResponse,
+    secure = false,
+  ): false | Promise<false> {
+    const pairing = this.pairingState
+    const authority = requestAudience(req.headers, secure)
+    const peer = req.peerAddress
+    if (pairing === undefined || peer === undefined
+      || authority === undefined || !this.isPairingAuthority(req, secure)) {
+      this.writePairingRejection(res, 401)
+      return false
+    }
+    if (pairing.budget.failures >= pairing.policy.maxTotalFailedAttempts) {
+      this.writePairingRejection(res, 429)
+      return false
+    }
+    const attempts = this.pairingAttempts.get(peer)
+    if (attempts !== undefined && attempts.lockedUntil > Date.now()) {
+      this.writePairingRejection(res, 429)
+      return false
+    }
+    // A served lock is spent: the next window starts from zero.
+    if (attempts !== undefined && attempts.lockedUntil !== 0) this.pairingAttempts.delete(peer)
+    if (tokenMatches(pin, pairing.pin)) {
+      this.pairingAttempts.delete(peer)
+      return this.exchange(req, res, secure, authority, undefined)
+    }
+    const failures = (this.pairingAttempts.get(peer)?.failures ?? 0) + 1
+    pairing.budget.failures += 1
+    this.pairingAttempts.set(peer, {
+      failures,
+      lockedUntil: failures >= pairing.policy.maxFailedAttempts
+        ? Date.now() + pairing.policy.lockoutMilliseconds
+        : 0,
+    })
+    this.writePairingRejection(res, 401)
     return false
   }
 
@@ -578,6 +813,37 @@ export class BrowserAuth {
     if (payload.issuedAt > now || payload.expiresAt <= now || payload.expiresAt <= payload.issuedAt
       || payload.expiresAt - payload.issuedAt > this.maxAgeMilliseconds) return undefined
     return payload
+  }
+
+  /** Whether the request Host is one this process pairs over the LAN. */
+  private isPairingAuthority(request: ConnectionTrustRequest, secure = false): boolean {
+    const pairing = this.pairingState
+    if (pairing === undefined) return false
+    const authority = header(request.headers, 'host')
+    return authority !== undefined
+      && isConfiguredAuthority(authority, pairing.policy.authorities, secure ? 'https:' : 'http:')
+  }
+
+  private writePairingPage(res: ConnectionIndexResponse): void {
+    // No referrer policy: this page's only request is the form's own POST, and
+    // under `no-referrer` browsers send that POST with the literal `Origin:
+    // null` instead of this authority, which the Host/Origin fence refuses.
+    res.writeHead(200, {
+      'cache-control': 'no-store',
+      'content-type': 'text/html; charset=utf-8',
+      'x-frame-options': 'DENY',
+    })
+    res.end(PAIRING_PAGE)
+  }
+
+  private writePairingRejection(res: ConnectionIndexResponse, status: 401 | 429): void {
+    res.writeHead(status, {
+      'cache-control': 'no-store',
+      'content-type': 'text/plain; charset=utf-8',
+    })
+    res.end(status === 429
+      ? 'too many pairing attempts; wait before trying again, or restart dsh web to mint a new PIN.\n'
+      : 'dsh web pairing rejected; check the PIN printed by dsh web.\n')
   }
 
   private writeUnauthorized(req: ConnectionIndexRequest, res: ConnectionIndexResponse): void {

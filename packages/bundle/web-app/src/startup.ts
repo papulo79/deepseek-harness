@@ -1,7 +1,7 @@
 /**
  * The web app's command-line provider: it parses the `dsh --profile web` flag
- * family (`--host`, `--port`, `--public-url`, `--trusted-host`, `--no-open`, TLS)
- * and its `--help` text, then provides the immutable values as
+ * family (`--host`, `--port`, `--public-url`, `--trusted-host`, `--pairing-host`,
+ * `--no-open`, TLS) and its `--help` text, then provides the immutable values as
  * {@link WEB_STARTUP_SERVICE}. Ordinary rows inject that service before
  * reading it from lazy config.
  * @module @deepseek-ai/dsh-web-app/startup
@@ -37,6 +37,8 @@ export interface WebStartupValues {
   publicUrl?: string
   /** Explicit `--trusted-host` authorities, in argument order. */
   trustedHosts: string[]
+  /** Explicit `--pairing-host` authorities, in argument order. */
+  pairingHosts: string[]
   /** Server certificate chain and unencrypted private key supplied together. */
   tls?: TlsConfig
 }
@@ -48,6 +50,7 @@ interface WebOptions {
   port?: string
   publicUrl?: string
   trustedHost?: string[]
+  pairingHost?: string[]
   tlsCert?: string
   tlsKey?: string
 }
@@ -66,6 +69,7 @@ function webCommand(): Command {
     .option('--port <port>', 'listen port; pass 0 to let the OS pick a free one')
     .option('--public-url <url>', 'advertise this HTTP(S) root in the printed, opened, runtime-context, and DSH_WEB_URL forms; grants no trust')
     .option('--trusted-host <authority...>', 'extra authority the /api browser-trust fence accepts (host or host:port; repeatable)')
+    .option('--pairing-host <authority...>', 'trusted authority allowed to show the LAN pairing PIN form (repeatable)')
     .option('--tls-cert <file>', 'PEM server certificate chain; requires --tls-key')
     .option('--tls-key <file>', 'unencrypted PEM private key; requires --tls-cert')
     .addHelpText('after', `
@@ -111,6 +115,11 @@ export function apply(ctx: Context): void {
         program.error(`error: ${(error as Error).message}`)
       }
     }
+    for (const host of options.pairingHost ?? []) {
+      if (!(options.trustedHost ?? []).includes(host)) {
+        program.error(`error: --pairing-host ${JSON.stringify(host)} requires the same authority in --trusted-host`)
+      }
+    }
     ctx.provide(WEB_STARTUP_SERVICE, {
       openBrowser: options.open,
       ...options.host !== undefined && { host: options.host },
@@ -118,6 +127,7 @@ export function apply(ctx: Context): void {
       ...options.publicUrl !== undefined && { publicUrl: options.publicUrl },
       ...tls !== undefined && { tls },
       trustedHosts: options.trustedHost ?? [],
+      pairingHosts: options.pairingHost ?? [],
     } satisfies WebStartupValues)
   })
   parseCmdline(ctx, program)
