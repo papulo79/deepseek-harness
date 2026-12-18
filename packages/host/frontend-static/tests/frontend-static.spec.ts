@@ -11,19 +11,43 @@ import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
 import * as Connection from '@deepseek-ai/dsh-client-connection'
+import * as Token from '@deepseek-ai/dsh-host-authentication-token'
+import { BrowserAuth } from '@deepseek-ai/dsh-host-authentication-token/src/browser-auth.ts'
 import LocalCredentials from '@deepseek-ai/dsh-credentials-local'
-import HttpServer from '@deepseek-ai/dsh-host-webserver'
+import HttpServer, { type WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 import * as FrontendStatic from '../src/index.ts'
+
+const heldIndex = vi.hoisted(() => ({
+  path: undefined as string | undefined,
+  entered: undefined as (() => void) | undefined,
+  release: undefined as Promise<undefined> | undefined,
+}))
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...original,
+    readFile: async (...args: Parameters<typeof original.readFile>) => {
+      if (args[0] === heldIndex.path) {
+        heldIndex.entered?.()
+        await heldIndex.release
+      }
+      return original.readFile(...args)
+    },
+  }
+})
 
 let root: string | undefined
 let context: Context | undefined
 
 afterEach(async () => {
+  heldIndex.path = undefined
+  heldIndex.entered = undefined
+  heldIndex.release = undefined
   await context?.fiber.dispose()
   context = undefined
   if (root !== undefined) await rm(root, { recursive: true, force: true })
@@ -31,18 +55,23 @@ afterEach(async () => {
 })
 
 /** Write a dist fixture and the authenticated Web rows, then boot them through the real Loader. */
-async function loadComposition(pairingAuthorities: string[] = []): Promise<Context> {
+async function loadComposition(options?: {
+  pairingAuthorities?: string[]
+}): Promise<Context> {
   root = await mkdtemp(join(tmpdir(), 'dsh-frontend-static-'))
   const dist = join(root, 'dist')
   await mkdir(dist)
   const distIndex = join(dist, 'index.html')
   await writeFile(distIndex, '<head></head><body>shell</body>')
   await writeFile(join(dist, 'app.js'), 'export {}')
+  await writeFile(join(dist, 'preview.html'), '<body>preview</body>')
   await writeFile(join(dist, 'blob.bin'), 'BLOB')
   await writeFile(join(dist, 'manifest.webmanifest'), '{}')
+  await writeFile(join(dist, 'icon-192.png'), 'PNG')
   await mkdir(join(dist, 'empty'))
   const configPath = join(root, 'cordis.yml')
-  const authorities = pairingAuthorities.map(entry => `'${entry}'`).join(', ')
+  const pairingAuthorities = options?.pairingAuthorities ?? []
+  const pairingList = pairingAuthorities.map(entry => `'${entry}'`).join(', ')
   await writeFile(configPath, [
     "- name: '@deepseek-ai/dsh-credentials-local'",
     '  config:',
@@ -53,10 +82,16 @@ async function loadComposition(pairingAuthorities: string[] = []): Promise<Conte
     "    host: '127.0.0.1'",
     '    port: 0',
     "- name: '@deepseek-ai/dsh-client-connection'",
-    '  config:',
-    `    trustedHosts: [${authorities}]`,
-    '    pairing:',
-    `      authorities: [${authorities}]`,
+    ...pairingAuthorities.length === 0 ? [] : [
+      '  config:',
+      `    trustedHosts: [${pairingList}]`,
+    ],
+    "- name: '@deepseek-ai/dsh-host-authentication-token'",
+    ...pairingAuthorities.length === 0 ? [] : [
+      '  config:',
+      '    pairing:',
+      `      authorities: [${pairingList}]`,
+    ],
     '- id: frontend',
     "  name: '@deepseek-ai/dsh-host-frontend-static'",
     '  config:',
@@ -72,6 +107,7 @@ async function loadComposition(pairingAuthorities: string[] = []): Promise<Conte
     ['@deepseek-ai/dsh-credentials-local', LocalCredentials],
     ['@deepseek-ai/dsh-host-webserver', HttpServer],
     ['@deepseek-ai/dsh-client-connection', Connection],
+    ['@deepseek-ai/dsh-host-authentication-token', Token],
     ['@deepseek-ai/dsh-host-frontend-static', FrontendStatic],
   ])
   context.loader.internal = {
@@ -90,13 +126,61 @@ async function loadComposition(pairingAuthorities: string[] = []): Promise<Conte
 }
 
 /** GET (by default) one path against the running server; returns status, content-type, and the body. */
-async function request(port: number, path: string, init?: RequestInit): Promise<{ status: number; type: string | null; body: string }> {
+async function request(
+  port: number | undefined,
+  path: string,
+  init?: RequestInit,
+): Promise<{ status: number; type: string | null; body: string }> {
+  if (port === undefined) throw new Error('frontend-static test: the listener has not bound a port')
   const response = await fetch(`http://127.0.0.1:${String(port)}${path}`, init)
   return {
     status: response.status,
     type: response.headers.get('content-type'),
     body: await response.text(),
   }
+}
+
+/**
+ * One request through raw node:http, because a phone sends a Host naming a LAN
+ * authority and the browser Fetch API owns that header.
+ */
+function lanRequest(
+  port: number,
+  method: string,
+  path: string,
+  options?: { authority?: string; cookie?: string; body?: string },
+): Promise<{ status: number; type: string | null; body: string; setCookie: string | null }> {
+  const body = options?.body
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path,
+      method,
+      headers: {
+        host: options?.authority ?? `192.168.1.5:${String(port)}`,
+        ...body === undefined ? {} : {
+          'content-type': 'application/x-www-form-urlencoded',
+          'content-length': String(Buffer.byteLength(body)),
+        },
+        ...options?.cookie === undefined ? {} : { cookie: options.cookie },
+      },
+    }, (response) => {
+      const chunks: Buffer[] = []
+      response.on('data', (chunk: Buffer) => chunks.push(chunk))
+      response.on('end', () => {
+        resolve({
+          status: response.statusCode ?? 0,
+          type: response.headers['content-type'] ?? null,
+          body: Buffer.concat(chunks).toString('utf8'),
+          setCookie: response.headers['set-cookie']?.[0] ?? null,
+        })
+      })
+    })
+    request.on('error', reject)
+    if (body !== undefined) request.write(body)
+    request.end()
+  })
 }
 
 describe('real Loader composition', () => {
@@ -108,7 +192,8 @@ describe('real Loader composition', () => {
     expect(unloaded).toEqual([])
     const server = loaded.webServer
     const port = server.port
-    const launchUrl = loaded.connection.authenticatedUrl(`http://127.0.0.1:${String(port)}`)
+    const auth = await BrowserAuth.create(loaded[Context.root], loaded.credentials, 30)
+    const launchUrl = new URL(auth.authenticatedUrl(`http://127.0.0.1:${String(port)}`))
     const exchange = await fetch(launchUrl, { redirect: 'manual' })
     expect(exchange.status).toBe(303)
     expect(exchange.headers.get('location')).toBe('./')
@@ -123,8 +208,8 @@ describe('real Loader composition', () => {
 
     expect(await request(port, '/')).toMatchObject({
       status: 401,
-      type: 'text/plain; charset=utf-8',
-      body: 'dsh web authentication required; reopen the URL printed by dsh web.\n',
+      type: null,
+      body: 'unauthorized',
     })
 
     // Real assets with their MIME types; a live rebuild is served on the next read.
@@ -134,6 +219,8 @@ describe('real Loader composition', () => {
       type: 'application/manifest+json',
       body: '{}',
     })
+    // The install icons are images; a launcher must not receive them as octet-stream.
+    expect(await request(port, '/icon-192.png')).toMatchObject({ status: 200, type: 'image/png', body: 'PNG' })
     expect(await request(port, '/app.js', { method: 'HEAD' })).toEqual({
       status: 200,
       type: 'text/javascript; charset=utf-8',
@@ -149,10 +236,13 @@ describe('real Loader composition', () => {
     const untap = server.tapIndex(html => html.replace('<head>', '<head><script>window.__T__=1</script>'))
     // A plugin row stands in for the Host's plugin-resource rows: the base the
     // shell inserts must precede it, not merely exist.
-    const offRows = loaded.on('webserver/index-inject', (rows) => {
+    const renderedFor: Connection.PeerScope[] = []
+    const offRows = loaded.on('webserver/index-inject', (rows, peer) => {
+      renderedFor.push(peer)
       rows.push({ kind: 'script-preload', src: 'plugins/boot.js' })
     })
-    for (const path of ['/', '/index.html', '/?view=test']) {
+    expect((await request(port, '/index.html?token=ordinary-query')).status).toBe(401)
+    for (const path of ['/', '/index.html', '/?view=test', '/index.html?token=ordinary-query']) {
       const got = await request(port, path, authenticated())
       expect(got.status).toBe(200)
       expect(got.type).toBe('text/html; charset=utf-8')
@@ -166,6 +256,11 @@ describe('real Loader composition', () => {
       expect(base).toBeLessThan(got.body.indexOf('<link rel="preload" as="script" href="plugins/boot.js">'))
       expect(base).toBeLessThan(got.body.indexOf('<script>window.__T__=1</script>'))
     }
+    // Default-token requests render for the Peer owned by the token provider.
+    const admission = loaded.connection.authentication.authenticate({ headers: { host: `127.0.0.1:${String(port)}`, cookie } })
+    if ('rejection' in admission) throw new Error('token provider refused its issued Cookie')
+    expect(admission.peer).not.toBe(loaded.connection.browserPeer)
+    expect(renderedFor).toEqual([admission.peer, admission.peer, admission.peer, admission.peer])
     offRows()
     expect(await request(port, '/', authenticated({ method: 'HEAD' }))).toEqual({
       status: 200,
@@ -223,77 +318,192 @@ describe('real Loader composition', () => {
     expect(() => server.registerFallback(() => {})).not.toThrow()
   })
 
+  it('uses centralized HTTP admission while public files and in-process reads stay independent', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    let attempts = 0
+    loaded.connection.authentication.register({ authenticate() {
+      attempts++
+      return undefined
+    } })
+    for (const path of ['/app.js', '/preview.html', '/missing.js', '/..%2f..%2foutside']) await request(loaded.webServer.port, path)
+    expect(attempts).toBe(0)
+    const inProcess = await loaded.webServer.readResource(new Request('http://reader.invalid/'), reader)
+    await inProcess.text()
+    expect(attempts).toBe(0)
+    expect((await request(loaded.webServer.port, '/')).status).toBe(401)
+    expect(attempts).toBe(1)
+    expect((await request(loaded.webServer.port, '/index.html', { method: 'HEAD' })).status).toBe(401)
+    expect(attempts).toBe(2)
+  })
+
+  it('renders each HTTP index for the Peer returned by page admission', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
+    expect(reader).not.toBe(loaded.connection.browserPeer)
+    let attempts = 0
+    const unregister = loaded.connection.authentication.register({
+      authenticate(input) {
+        attempts++
+        const value = input.headers instanceof Headers ? input.headers.get('x-reader') : input.headers['x-reader']
+        return value === 'external' ? reader : undefined
+      },
+    })
+    const renderedFor: Connection.PeerScope[] = []
+    loaded.on('webserver/index-inject', (rows, peer) => {
+      renderedFor.push(peer)
+      rows.push({ kind: 'global', name: '__READER__', value: peer === reader })
+    })
+    for (const path of ['/', '/index.html']) {
+      const response = await request(loaded.webServer.port, path, { headers: { 'x-reader': 'external' } })
+      expect(response.status).toBe(200)
+      expect(response.body).toContain('globalThis["__READER__"] = true')
+    }
+    expect(renderedFor).toEqual([reader, reader])
+    expect(attempts).toBe(2)
+    await unregister()
+    expect((await request(loaded.webServer.port, '/', { headers: { 'x-reader': 'external' } })).status).toBe(401)
+  })
+
+  it('reports unavailable authentication without rendering the index', async () => {
+    const loaded = await loadComposition()
+    loaded.connection.authentication.register({ authenticate() { throw new Error('provider unavailable') } })
+    const rendered = vi.fn()
+    loaded.on('webserver/index-inject', rendered)
+    for (const path of ['/', '/index.html']) {
+      expect(await request(loaded.webServer.port, path)).toMatchObject({ status: 503, body: 'authentication unavailable' })
+      expect(await request(loaded.webServer.port, path, { method: 'HEAD' })).toMatchObject({ status: 503, body: '' })
+    }
+    expect(rendered).not.toHaveBeenCalled()
+  })
+
   it('serves the LAN pairing page and exchanges its PIN for the session cookie', { timeout: 60_000 }, async () => {
-    const loaded = await loadComposition(['192.168.1.5'])
+    const loaded = await loadComposition({ pairingAuthorities: ['192.168.1.5'] })
     const port = loaded.webServer.port
-    const pairing = loaded.connection.pairing
-    expect(pairing?.pin).toMatch(/^\d{6}$/u)
-    const pin = pairing!.pin
+    if (port === undefined) throw new Error('webserver did not bind a port')
+    const entries: WebEntryUrl[] = []
+    loaded.emit(loaded.webServer, 'webserver/entry-url', `http://192.168.1.5:${String(port)}/`, entries)
+    const note = entries.find(entry => entry.note !== undefined)?.note
+    const pin = note?.slice('pairing PIN: '.length)
+    expect(pin).toMatch(/^\d{6}$/u)
     const wrong = pin === '000000' ? '111111' : '000000'
+    const authority = `192.168.1.5:${String(port)}`
 
-    const page = await lanRequest(port, 'GET', '/')
+    const page = await lanRequest(port, 'GET', '/', { authority })
     expect(page).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
-    expect(page.body).toContain('<form method="post" action="/pair">')
-    expect(page.body).toContain('name="pin"')
+    expect(page.body).toContain('<form method="post" action="./pair">')
     expect(page.body).not.toContain(pin)
-    // An authority that is not the configured LAN literal keeps the 401.
-    expect((await lanRequest(port, 'GET', '/', { authority: 'other.example' })).status).toBe(401)
-
-    expect((await lanRequest(port, 'POST', '/pair', { body: `pin=${wrong}` })).status).toBe(401)
+    expect((await lanRequest(port, 'GET', '/', { authority: 'other.example' })).status).toBe(403)
+    expect((await lanRequest(port, 'POST', '/pair', { authority, body: `pin=${wrong}` })).status).toBe(401)
 
     const paired = await lanRequest(port, 'POST', '/pair', {
-      body: new URLSearchParams({ pin }).toString(),
+      authority,
+      body: new URLSearchParams({ pin: pin! }).toString(),
     })
     expect(paired.status).toBe(303)
     expect(paired.setCookie).not.toBeNull()
     const cookie = paired.setCookie!.split(';', 1)[0]!
-
-    // The issued cookie serves the shell on the same LAN authority.
-    const shell = await lanRequest(port, 'GET', '/', { cookie })
+    const shell = await lanRequest(port, 'GET', '/', { authority, cookie })
     expect(shell).toMatchObject({ status: 200, type: 'text/html; charset=utf-8' })
     expect(shell.body).toContain('shell')
   })
-})
 
-/**
- * One request through raw node:http, because a phone sends a Host naming a LAN
- * authority and the browser Fetch API owns that header.
- */
-function lanRequest(
-  port: number,
-  method: string,
-  path: string,
-  options?: { authority?: string; cookie?: string; body?: string },
-): Promise<{ status: number; type: string | null; body: string; setCookie: string | null }> {
-  const body = options?.body
-  return new Promise((resolve, reject) => {
-    const request = httpRequest({
-      host: '127.0.0.1',
-      port,
-      path,
-      method,
-      headers: {
-        host: options?.authority ?? `192.168.1.5:${String(port)}`,
-        ...body === undefined ? {} : {
-          'content-type': 'application/x-www-form-urlencoded',
-          'content-length': String(Buffer.byteLength(body)),
-        },
-        ...options?.cookie === undefined ? {} : { cookie: options.cookie },
-      },
-    }, (response) => {
-      const chunks: Buffer[] = []
-      response.on('data', (chunk: Buffer) => chunks.push(chunk))
-      response.on('end', () => {
-        resolve({
-          status: response.statusCode ?? 0,
-          type: response.headers['content-type'] ?? null,
-          body: Buffer.concat(chunks).toString('utf8'),
-          setCookie: response.headers['set-cookie']?.[0] ?? null,
-        })
-      })
-    })
-    request.on('error', reject)
-    if (body !== undefined) request.write(body)
-    request.end()
+  it.each(['request', 'peer'] as const)('does not inject an index after its %s ends during file reading', { timeout: 60_000 }, async (ended) => {
+    const loaded = await loadComposition()
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    const controller = new AbortController()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    heldIndex.path = join(root!, 'dist', 'index.html')
+    heldIndex.entered = () => { entered.resolve(undefined) }
+    heldIndex.release = release.promise
+    const renderedFor: Connection.PeerScope[] = []
+    loaded.on('webserver/index-inject', (_rows, peer) => { renderedFor.push(peer) })
+    const result = loaded.webServer.readResource(new Request('http://reader.invalid/', { signal: controller.signal }), reader)
+    const outcome = result.then(() => 'served', () => 'cancelled')
+    try {
+      await entered.promise
+      if (ended === 'request') controller.abort()
+      else await reader.dispose()
+      release.resolve(undefined)
+      expect(await outcome).toBe('cancelled')
+      expect(renderedFor).toEqual([])
+    } finally {
+      release.resolve(undefined)
+      await outcome
+    }
   })
-}
+
+  it('answers in-process reads for the given Peer without browser authentication', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const server = loaded.webServer
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    const read = (path: string, init?: RequestInit) => server.readResource(new Request(`http://reader.invalid${path}`, init), reader)
+    const renderedFor: Connection.PeerScope[] = []
+    loaded.on('webserver/index-inject', (rows, peer) => {
+      renderedFor.push(peer)
+      rows.push({ kind: 'global', name: '__READER__', value: peer === reader })
+    })
+
+    // The index renders for the reader's Peer with no cookie or token, and
+    // keeps the entry-directory base ahead of the injected rows.
+    for (const path of ['/', '/index.html']) {
+      const index = await read(path)
+      expect(index.status).toBe(200)
+      expect(index.headers.get('content-type')).toBe('text/html; charset=utf-8')
+      const html = await index.text()
+      expect(html).toContain('globalThis["__READER__"] = true')
+      expect(html.indexOf('<base href="./">')).toBeLessThan(html.indexOf('__READER__'))
+      expect(html).toContain('shell')
+    }
+    expect(renderedFor).toEqual([reader, reader])
+    const head = await read('/', { method: 'HEAD' })
+    expect({ status: head.status, type: head.headers.get('content-type'), body: await head.text() })
+      .toEqual({ status: 200, type: 'text/html; charset=utf-8', body: '' })
+
+    // Assets, misses, traversal, and methods keep the HTTP semantics.
+    const asset = await read('/app.js')
+    expect({ status: asset.status, type: asset.headers.get('content-type'), body: await asset.text() })
+      .toEqual({ status: 200, type: 'text/javascript; charset=utf-8', body: 'export {}' })
+    expect((await read('/missing.js')).status).toBe(404)
+    expect((await read('/..%2f..%2fetc%2fpasswd')).status).toBe(403)
+    expect((await read('/app.js', { method: 'POST', body: 'x' })).status).toBe(405)
+    await expect(read('/bad%00path')).rejects.toThrow()
+    await rm(join(root!, 'dist', 'index.html'))
+    expect((await read('/')).status).toBe(404)
+  })
+
+  it('lets browsers revalidate every file except the index', { timeout: 60_000 }, async () => {
+    const loaded = await loadComposition()
+    const base = `http://127.0.0.1:${String(loaded.webServer.port)}`
+    const first = await fetch(`${base}/app.js`)
+    const etag = first.headers.get('etag')
+    if (etag === null) throw new Error('a dist file carried no ETag')
+    expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/)
+    expect(first.headers.get('cache-control')).toBe('no-cache')
+    expect(await first.text()).toBe('export {}')
+
+    const revalidated = await fetch(`${base}/app.js`, { headers: { 'if-none-match': etag } })
+    expect([revalidated.status, revalidated.headers.get('etag'), revalidated.headers.get('cache-control')]).toEqual([304, etag, 'no-cache'])
+    expect(await revalidated.text()).toBe('')
+    // An in-process read revalidates the same way.
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    const read = await loaded.webServer.readResource(new Request(`${base}/app.js`, { headers: { 'if-none-match': etag } }), reader)
+    expect(read.status).toBe(304)
+
+    // New content under the same name changes the ETag, so the stale copy is replaced.
+    await writeFile(join(root!, 'dist', 'app.js'), 'export const rebuilt = true')
+    const rebuilt = await fetch(`${base}/app.js`, { headers: { 'if-none-match': etag } })
+    expect(rebuilt.status).toBe(200)
+    expect(rebuilt.headers.get('etag')).not.toBe(etag)
+    expect(await rebuilt.text()).toBe('export const rebuilt = true')
+
+    // Only the rendered index carries no cache headers; another HTML file revalidates.
+    const html = await fetch(`${base}/preview.html`)
+    expect([html.status, html.headers.get('cache-control')]).toEqual([200, 'no-cache'])
+    expect(html.headers.get('etag')).toMatch(/^W\//)
+    expect(await html.text()).toBe('<body>preview</body>')
+    const index = await loaded.webServer.readResource(new Request(`${base}/`), reader)
+    expect([index.status, index.headers.get('cache-control'), index.headers.get('etag')]).toEqual([200, null, null])
+  })
+})

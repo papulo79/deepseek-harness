@@ -1,27 +1,28 @@
 /**
- * Browser-trust fence for every /api request. Defends the two confused-deputy
- * paths a browser opens against a local HTTP API — DNS rebinding (Host names
- * the attacker's domain while the socket reaches this server) and cross-site
- * requests fired from a malicious page. The Host fence binds every request,
- * browser-looking or not: over plain HTTP a browser attaches neither Origin
- * nor Fetch-Metadata to reads (images and navigations — those
- * headers go only to trustworthy destinations), so an unmarked request may
- * still be a rebound browser read and Host is the one header rebinding cannot
- * forge. Non-browser and remote clients pass the same fence via loopback,
- * deployment-derived LAN IP literals, or a declared `trustedHosts` authority.
- * Network reachability and authentication stay out of scope: binding policy
- * belongs to the webserver config, and this fence is not an auth layer.
+ * Checks Host even without Origin or Fetch Metadata because plain HTTP browser reads can omit both. This
+ * limits DNS rebinding and cross-site requests. Peer authentication remains separate.
+ * @see [Browser authentication and request trust](../README.md#browser-authentication-and-request-trust)
  */
 
 import { isLoopbackHostname } from './loopback-hostname.ts'
-import { requestHeader } from './request-headers.ts'
 import type { ConnectionTrustRequest } from './rpc.ts'
 
-/** Normalized URL of a Host-header authority (hostname lowercased, default port stripped, IPv6 bracketed), or undefined when unparsable. */
-function parseAuthority(authority: string): URL | undefined {
+function header(headers: ConnectionTrustRequest['headers'], name: string): string | undefined {
+  if (headers instanceof Headers) return headers.get(name) ?? undefined
+  const value = headers[name]
+  return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * Normalized URL of a bare authority (hostname lowercased, default port
+ * stripped, IPv6 bracketed), or undefined when unparsable.
+ * @param authority - `host` or `host:port` text.
+ * @param scheme - special scheme to parse under; its default port is the one stripped.
+ */
+function parseAuthority(authority: string, scheme: 'http:' | 'https:' = 'http:'): URL | undefined {
   try {
-    // http: is a WHATWG "special scheme": parsing yields a non-empty hostname or throws.
-    return new URL(`http://${authority}`)
+    // http: and https: are WHATWG "special schemes": parsing yields a non-empty hostname or throws.
+    return new URL(`${scheme}//${authority}`)
   } catch {
     return undefined
   }
@@ -55,21 +56,19 @@ export function assertTrustedAuthority(entry: string): void {
  * shapes like `host:port ` as port-less.
  */
 function canonicalAuthority(entry: string, entryUrl: URL): string {
-  // An authority that parsed under http cannot fail under https.
-  const port = entryUrl.port !== '' ? entryUrl.port : new URL(`https://${entry}`).port
+  const port = entryUrl.port !== '' ? entryUrl.port : new URL(`${entryUrl.protocol === 'http:' ? 'https:' : 'http:'}//${entry}`).port
   return port === '' ? entryUrl.hostname : `${entryUrl.hostname}:${port}`
 }
 
 /**
  * Whether the request authority matches a `trustedHosts` entry. An entry with
  * an explicit port matches that exact authority; a port-less entry matches the
- * hostname on any port (the shape the CLI derives for IP-literal LAN serving,
- * where the bound port may be OS-assigned). Both sides compare through WHATWG
- * normalization, so case and a redundant `:80` never decide trust.
+ * hostname on any port. Both sides compare through WHATWG normalization,
+ * so case and a redundant scheme-default port never decide trust.
  */
-function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[]): boolean {
+function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[], protocol: 'http:' | 'https:'): boolean {
   return trustedHosts.some((entry) => {
-    const entryUrl = parseAuthority(entry)
+    const entryUrl = parseAuthority(entry, protocol)
     if (entryUrl === undefined) return false
     return canonicalAuthority(entry, entryUrl) === entryUrl.hostname
       ? entryUrl.hostname === hostUrl.hostname
@@ -78,48 +77,45 @@ function isTrustedAuthority(hostUrl: URL, trustedHosts: readonly string[]): bool
 }
 
 /**
- * Whether a request `Host` authority matches one configured entry. The matching
- * rules are the ones the trust fence applies, so a browser admitted by
- * `trustedHosts` is the same browser eligible for LAN pairing.
- * @param authority - the request `Host` value.
- * @param trustedHosts - configured `host` or `host:port` entries.
- * @returns true when the authority matches a configured entry.
+ * Classify an authority already accepted by {@link assertTrustedAuthority}.
+ * @param entry - the configured authority, verbatim.
+ * @returns true unless the entry parses as a loopback hostname.
  */
-export function isConfiguredAuthority(authority: string, trustedHosts: readonly string[]): boolean {
-  const authorityUrl = parseAuthority(authority)
-  return authorityUrl !== undefined && isTrustedAuthority(authorityUrl, trustedHosts)
+export function isRemoteAuthority(entry: string): boolean {
+  const url = parseAuthority(entry)
+  return url === undefined || !isLoopbackHostname(url.hostname)
 }
 
 /**
- * Whether a `pairing.authorities` entry can ever satisfy the fence. A request
- * matches a port-less entry on any port, so the entry is reachable when it is
- * loopback or shares its hostname with a `trustedHosts` entry whose port is
- * open or equal. An entry the fence always refuses would serve a pairing page
- * whose every submission is a 403, so the owning plugin rejects it at load.
- * @param entry - configured pairing authority (`host` or `host:port`).
- * @param trustedHosts - configured fence authorities.
- * @returns true when both admit one common request authority.
+ * Whether a parsed authority names the deployment's own bind address. A browser
+ * dialing that literal sends it as Host, and accepting it grants nothing
+ * further: the literal is no rebinding target, the Origin and cross-site checks
+ * still apply, and it stays outside `trustedHosts`. Matching ignores the port,
+ * like a port-less entry, and any `%zone` id (an interface selector, not
+ * address text).
  */
-export function isReachablePairingAuthority(entry: string, trustedHosts: readonly string[]): boolean {
-  const entryUrl = parseAuthority(entry)
-  if (entryUrl === undefined) return false
-  if (isLoopbackHostname(entryUrl.hostname)) return true
-  const entryPort = canonicalAuthority(entry, entryUrl) === entryUrl.hostname ? undefined : entryUrl.port
-  return trustedHosts.some((trusted) => {
-    const trustedUrl = parseAuthority(trusted)
-    if (trustedUrl === undefined || trustedUrl.hostname !== entryUrl.hostname) return false
-    const trustedPort = canonicalAuthority(trusted, trustedUrl) === trustedUrl.hostname ? undefined : trustedUrl.port
-    return entryPort === undefined || trustedPort === undefined || entryPort === trustedPort
-  })
+function isBindAddressAuthority(hostUrl: URL, bindHost: string | undefined): boolean {
+  if (bindHost === undefined) return false
+  const zoneAt = bindHost.indexOf('%')
+  const address = zoneAt === -1 ? bindHost : bindHost.slice(0, zoneAt)
+  const bindUrl = parseAuthority(address.includes(':') ? `[${address}]` : address)
+  return bindUrl !== undefined && bindUrl.hostname === hostUrl.hostname
 }
 
 /**
- * Decide whether one /api request may reach the RPC bridge.
+ * Decide whether one request satisfies the deployment's source policy.
  * @param request - Node HTTP or Fetch request facts (headers).
  * @param trustedHosts - non-loopback authorities this deployment serves: exact `host:port`, or port-less `host` matching any port.
- * @returns true when the Host is ours (loopback or trusted) and any attached browser markers are same-origin.
+ * @param bindHost - the listener's own bind IP literal, accepted on any port independently of `trustedHosts`.
+ * @param protocol - listener protocol for default Host ports; HTTP when no Web carrier is mounted.
+ * @returns true when the Host is ours (loopback, the bind address, or trusted) and any attached browser markers are same-origin.
  */
-export function isTrustedApiRequest(request: ConnectionTrustRequest, trustedHosts: readonly string[]): boolean {
+export function isTrustedApiRequest(
+  request: ConnectionTrustRequest,
+  trustedHosts: readonly string[],
+  bindHost?: string,
+  protocol: 'http:' | 'https:' = 'http:',
+): boolean {
   // Host fence (DNS-rebinding defense), applied to every request: the browser
   // fills Host from the URL it believes it is talking to, so a rebound page
   // carries the attacker's domain here even though the socket lands on this
@@ -127,23 +123,46 @@ export function isTrustedApiRequest(request: ConnectionTrustRequest, trustedHost
   // (images and navigations) arrives with neither Origin nor
   // Fetch-Metadata, indistinguishable from curl, and its response is readable
   // by the rebound page.
-  const host = requestHeader(request.headers, 'host')
+  const host = header(request.headers, 'host')
   if (host === undefined) return false
-  const hostUrl = parseAuthority(host)
+  const hostUrl = parseAuthority(host, protocol)
   if (hostUrl === undefined) return false
-  if (!isLoopbackHostname(hostUrl.hostname) && !isTrustedAuthority(hostUrl, trustedHosts)) return false
+  if (!isLoopbackHostname(hostUrl.hostname)
+    && !isTrustedAuthority(hostUrl, trustedHosts, protocol)
+    && !isBindAddressAuthority(hostUrl, bindHost)) return false
   // Cross-site fence: modern browsers label the initiator relationship on
   // every fetch; an explicit cross-site marker is refused regardless of Origin.
-  if (requestHeader(request.headers, 'sec-fetch-site') === 'cross-site') return false
+  if (header(request.headers, 'sec-fetch-site') === 'cross-site') return false
   // Origin fence: when a browser attaches an Origin it must be exactly this
   // authority (compared through the same normalization as the Host). Absent
   // Origin is fine — the Host fence above already bound the request. The
   // literal "null" (sandboxed iframes, file: pages) is an opaque origin, refused.
-  const origin = requestHeader(request.headers, 'origin')
+  const origin = header(request.headers, 'origin')
   if (origin === undefined) return true
+  return isSameAuthorityOrigin(origin, host)
+}
+
+/**
+ * Compare Host under the Origin's HTTP(S) scheme so default ports normalize
+ * consistently. The transport may remain HTTP behind an HTTPS proxy.
+ * @param origin - verbatim Origin header value.
+ * @param host - verbatim Host header value already accepted by the Host fence.
+ * @returns true only when the Origin is this listener's own `http(s)` authority.
+ */
+function isSameAuthorityOrigin(origin: string, host: string): boolean {
+  let originUrl: URL
   try {
-    return new URL(origin).host === hostUrl.host
+    originUrl = new URL(origin)
   } catch {
     return false
   }
+  // Only http(s) can name this listener: the opaque `null` already threw above,
+  // and every other scheme (file:, ftp:) fails here rather than matching by
+  // hostname alone.
+  const scheme = originUrl.protocol === 'https:' ? 'https:'
+    : originUrl.protocol === 'http:' ? 'http:'
+      : undefined
+  if (scheme === undefined) return false
+  const hostUrl = parseAuthority(host, scheme)
+  return hostUrl !== undefined && originUrl.host === hostUrl.host
 }
