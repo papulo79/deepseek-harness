@@ -112,6 +112,30 @@ lanzador con:
   puesto (el 3080 de la sesión de escritorio); sin él, el lanzador se niega si
   detecta ocupado ese puerto.
 
+La unidad completa de este puesto, como plantilla para otro servidor:
+
+```ini
+[Unit]
+Description=DeepSeek Harness Web LAN
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+WorkingDirectory=/home/reverendo/Desarrollo/deepseek-harness
+Environment=PATH=/home/reverendo/.nvm/versions/node/v24.24.0/bin:/home/reverendo/.nvm/versions/node/v22.22.1/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DSH_HOST=192.168.1.142
+Environment=DSH_PAIRING_HOST=dsp.bitmachin.net
+ExecStart=/home/reverendo/Desarrollo/deepseek-harness/local-changes/arrancar-web.sh --sin-avisos --permitir-multi
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+En otro servidor cambia las rutas, la IP, el dominio y las rutas de Node/pnpm.
+
 `0.3.0` exige Node `^24.22.3 || >=26.13.1`; el servicio debe usar Node 24 en su
 `PATH` (por ejemplo `/home/reverendo/.nvm/versions/node/v24.24.0/bin` por
 delante de la ruta donde esté `pnpm`). El lanzador pasa la autoridad de
