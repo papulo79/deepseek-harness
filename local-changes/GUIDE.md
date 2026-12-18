@@ -4,6 +4,32 @@ Esta carpeta guarda los cambios propios de este fork de `deepseek-harness`
 sobre el proyecto original, para poder seguir actualizando desde upstream sin
 perderlos y sin dejar de recibir las funcionalidades nuevas.
 
+## Si te pide actualizar otro servidor
+
+Si un agente recibe la orden de actualizar este fork en otro servidor que ya
+tiene el proyecto, debe ejecutar la sección «Actualizar un servidor que ya
+tiene el proyecto» en este orden:
+
+1. Entrar en el repositorio existente y comprobar `git status --short`; si hay
+   cambios sin commitear, detenerse y avisar.
+2. `git fetch origin`, `git switch replay/upstream-20261218` y
+   `git pull --ff-only origin replay/upstream-20261218`.
+3. Usar Node 24 y ejecutar `pnpm install` y `pnpm run build`.
+4. Revisar `~/.config/systemd/user/dsh-web.service`: `PATH` con Node 24,
+   `WorkingDirectory`/`ExecStart` de esa máquina, sus propios `DSH_HOST` y
+   `DSH_PAIRING_HOST`, y `--permitir-multi` solo si hay otro `dsh web` en el
+   3080.
+5. `systemctl --user daemon-reload`, `systemctl --user restart dsh-web.service`,
+   comprobar `systemctl --user is-active dsh-web.service`, leer el PIN con
+   `journalctl --user -u dsh-web.service -b --no-pager | grep 'pairing PIN' | tail -n 1`
+   y verificar que la URL responde y muestra `Versión actual: 0.3.0-rc.4`.
+
+No debe clonar el repositorio, reaplicar `local-changes/patches/` ni borrar
+`~/.dsh`. Si un paso falla, debe detenerse y mostrar el error en lugar de dejar
+la actualización a medias. Si el checkout todavía está en una rama antigua y no
+tiene este texto, puede leer la guía de la rama nueva con
+`git fetch origin && git show origin/replay/upstream-20261218:local-changes/GUIDE.md`.
+
 ## Cómo está montado
 
 | Remoto | Repositorio | Papel |
